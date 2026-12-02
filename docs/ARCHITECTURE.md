@@ -1,0 +1,39 @@
+# Architecture
+
+## Overview
+
+`Minimal X` wraps the real `https://x.com` web application inside a fixed-width (`500pt`) dark-first native macOS AppKit window and applies a reversible, horizontal-only minimalist layer across logged-in X browsing pages (`/home`, threads, profiles, explore, bookmarks) so the left panel only appears when toggled by the user.
+X's own web client performs all authentication, ranking, media playback, and virtualized infinite-scroll requests directly inside WebKit.
+
+```mermaid
+flowchart LR
+    App["MinimalXApp (AppKit Shell + Chrome)"] --> Engine["MinimalXWebEngine (MinimalXWebView + Delegates)"]
+    App --> Core["MinimalXCore (Policy + Appearance + PullTracker + Resources)"]
+    Engine --> Core
+    Engine --> Rules["WKContentRuleList (css-display-none)"]
+    Engine --> Bridge["Isolated WKContentWorld (.defaultClient)"]
+    Engine --> Store["WKWebsiteDataStore.default() + night_mode seed"]
+    Rules --> X["Live x.com DOM"]
+    Bridge --> X
+    Bridge -. "pageState / scrollEdge (weak proxy)" .-> Engine
+```
+
+## Module Responsibilities
+
+| Module | Path | Owns |
+| --- | --- | --- |
+| `MinimalXCore` | `Sources/MinimalXCore/` | Pure HTTPS origin/host/route/thread/overlay classification (`XURLPolicy`), dark-default appearance & `night_mode` cookie seeding (`MinimalXAppearance`), trackpad pull-to-refresh state machine (`PullToRefreshTracker`), flash-free readiness curtain (`RevealGate` + `RevealReadiness`), `MinimalXWebView` event observer, Safari-aligned UA formatting, bundle-safe resource loading, and `MinimalXWebEngine`. |
+| `MinimalXApp` | `Sources/MinimalXApp/` | AppKit `NSApplicationDelegate`, transparent-titlebar `MainWindowController` with icon-only toolbar, `ProgressHairlineView`, `PullToRefreshIndicatorView`, `MinimalXBannerView`, full macOS menu bar with Appearance submenu, Smart Home, `RevealGate`-driven fade-in reveal, video pause on close, and `Clear Local Session` confirmation. |
+| Bundle Assets | `Sources/MinimalXCore/Resources/` | `minimal-rules.json` (CSP-proof hiding selectors), `minimal-layout.css` (horizontal-only constructed stylesheet centering), and `minimal-bridge.js` (document-start provisional hider, pre-paint microtask composer tagger, debounced scroll-aware isolated-world gate, dialog/challenge monitor, `scrollEdge` reporter, and Smart Home / media helpers). |
+| Packaging | `scripts/bundle.sh` | Release SwiftPM build, `.icns` generation, `Minimal X.app` assembly with `Info.plist` and `Contents/Resources`, and ad-hoc `codesign`. |
+
+## Key Safety and Performance Boundaries
+
+1. **Horizontal-only layout CSS:** `minimal-layout.css` never sets `overflow`, `height`, `justify-content`, `position`, `transform`, `contain`, `will-change`, `display`, `scroll-behavior`, or rules on `body`. Leaving `body` overflow `visible` keeps `window.scrollY` intact for X's React virtualizer and infinite scroll.
+2. **Pre-paint hiding and `RevealGate` readiness curtain:** `minimal-bridge.js` injects at `.atDocumentStart` so `data-xmin="on"` and `minimal-layout.css` apply before first paint on eligible routes (never on auth, settings, root, or Full X), with a 3 s provisional cap that drops immediately on signed-out, password, or challenge markers. When React mounts the home composer, `MutationObserver` tags `[data-xmin-role="inline-composer"]` synchronously in the microtask checkpoint before paint. `RevealGate` covers cold starts and reloads at `didCommit`, ignores stale `docId` messages, reveals immediately on auth/signed-out/Full X/errors, waits on minimal `/home` until minimal mode is active and the composer is hidden when Hide Composer is on (with a 250 ms no-composer grace if tweets mount first, plus 2.5 s commit / 4.0 s absolute caps), and fades the view in cleanly.
+3. **Scroll-safe bridge scheduling:** `minimal-bridge.js` runs in `WKContentWorld.defaultClient` (`forMainFrameOnly: true`), filters `style` strictly to dialog elements and `src` strictly to `<iframe>` elements, debounces steady-state mutations (150 ms quiet / 750 ms maxWait, deferring during active scroll; 16 ms during the initial load window), performs diff-only attribute writes, and avoids `getBoundingClientRect()` on the mutation path.
+4. **Native pull-to-refresh without JS wheel listeners:** `MinimalXWebView` observes `scrollWheel(with:)` in AppKit and always calls `super`, keeping WebKit threaded scrolling intact. `PullToRefreshTracker` ignores wheel mice, momentum inertia, mid-scroll pulls, horizontal swipes, auth routes, and open dialogs.
+5. **CSP-safe presentation and dialog protection:** Element hiding uses `WKContentRuleList` (`css-display-none`) scoped to `html[data-xmin="on"]` with `:not([data-xmin-has-dialog="true"])`; column centering uses a constructed `CSSStyleSheet` (`document.adoptedStyleSheets`).
+6. **Non-destructive dark default:** `NSApp.appearance` defaults to `.darkAqua` before window creation, window/under-page backgrounds follow `webView.themeColor` (fallback `#000000`), and `night_mode=2` is seeded on `.x.com` only when no `night_mode` cookie exists.
+7. **Route and overlay safety:** Minimal mode activates across logged-in X browsing routes (`/home`, `/<handle>/status/<id>`, profiles, explore, bookmarks), hides the full composer section on `/home` only (never hiding thread reply boxes), preserves existing `data-xmin` on `/photo/N`, `/video/N`, and `/compose/*` overlays to prevent scroll jumps, and always forces `data-xmin` off on `/settings/*`, auth/challenge routes, password inputs, or challenge iframes.
+8. **Bundle resource isolation:** Inside a `.app` bundle, `ResourceLoader` reads strictly from `Bundle.main.resourceURL` (`Contents/Resources`) and reports missing assets rather than falling back to a developer build directory.

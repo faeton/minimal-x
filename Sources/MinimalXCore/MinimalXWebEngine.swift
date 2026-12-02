@@ -1,0 +1,1364 @@
+import AppKit
+import Foundation
+import OSLog
+import WebKit
+
+/// Configuration options for creating a `MinimalXWebEngine`.
+public struct MinimalXEngineOptions: Sendable {
+    public var initialMinimalModeEnabled: Bool
+    public var initialHideInlineComposer: Bool
+    public var healthCheckDelaySeconds: TimeInterval
+    public var isInspectable: Bool
+    public var presentPopupWindows: Bool
+    public var ruleListIdentifier: String
+    public var provisionalMaxMs: Int
+    public var revealCapAfterCommit: TimeInterval
+    public var revealAbsoluteCap: TimeInterval
+    public var revealComposerGrace: TimeInterval
+    public var startCovered: Bool
+    public var autoRestoreMinimalAfterLogin: Bool
+    /// Seconds after a finished full load that X may stay on its splash logo before recovery (0 disables).
+    public var stallTimeoutSeconds: TimeInterval
+
+    public init(
+        initialMinimalModeEnabled: Bool = true,
+        initialHideInlineComposer: Bool = true,
+        healthCheckDelaySeconds: TimeInterval = 8.0,
+        isInspectable: Bool = false,
+        presentPopupWindows: Bool = true,
+        ruleListIdentifier: String = "local.minimalx.rules.v1",
+        provisionalMaxMs: Int = 3000,
+        revealCapAfterCommit: TimeInterval = 2.5,
+        revealAbsoluteCap: TimeInterval = 4.0,
+        revealComposerGrace: TimeInterval = 0.25,
+        startCovered: Bool = true,
+        autoRestoreMinimalAfterLogin: Bool = true,
+        stallTimeoutSeconds: TimeInterval = 8.0
+    ) {
+        self.initialMinimalModeEnabled = initialMinimalModeEnabled
+        self.initialHideInlineComposer = initialHideInlineComposer
+        self.healthCheckDelaySeconds = healthCheckDelaySeconds
+        self.isInspectable = isInspectable
+        self.presentPopupWindows = presentPopupWindows
+        self.ruleListIdentifier = ruleListIdentifier
+        self.provisionalMaxMs = provisionalMaxMs
+        self.revealCapAfterCommit = revealCapAfterCommit
+        self.revealAbsoluteCap = revealAbsoluteCap
+        self.revealComposerGrace = revealComposerGrace
+        self.startCovered = startCovered
+        self.autoRestoreMinimalAfterLogin = autoRestoreMinimalAfterLogin
+        self.stallTimeoutSeconds = stallTimeoutSeconds
+    }
+}
+
+/// Core WebKit engine managing the persistent X session, CSP-safe content rules,
+/// isolated-world minimal bridge, popup OAuth windows, and route/health state.
+@MainActor
+public final class MinimalXWebEngine: NSObject {
+    public static let messageHandlerName = "minimalX"
+
+    private static let logger = Logger(subsystem: "local.minimalx.app", category: "WebEngine")
+
+    public let webView: MinimalXWebView
+    public let websiteDataStore: WKWebsiteDataStore
+    public let assets: MinimalXResourceLoader.Assets
+    public let revealGate: RevealGate
+
+    public private(set) var isMinimalModeEnabled: Bool
+    public private(set) var hideInlineComposer: Bool
+    public private(set) var currentURL: URL?
+    public private(set) var lastPageState: MinimalXPageState?
+    public private(set) var bannerState: MinimalXBannerState = .none
+    public private(set) var isLoading: Bool = false
+    public private(set) var canGoBack: Bool = false
+    public private(set) var canGoForward: Bool = false
+    public private(set) var estimatedProgress: Double = 0
+    public private(set) var isAtTop: Bool = true
+    public private(set) var isPullRefreshing: Bool = false
+    public private(set) var pageThemeColor: NSColor?
+    public private(set) var contentRuleListInstalled: Bool
+
+    public var isContentCovered: Bool { revealGate.isContentCovered }
+    public var activePopupCount: Int { popupControllers.count }
+
+    /// Called whenever navigation state, URL, minimal state, or telemetry changes.
+    public var onStateChange: (() -> Void)?
+    /// Called whenever the reveal curtain covers (`true`) or reveals (`false`) the web view.
+    public var onRevealChange: ((Bool, String) -> Void)?
+    /// Called whenever the banner state changes.
+    public var onBannerChange: ((MinimalXBannerState) -> Void)?
+    /// Called whenever the page's reported `themeColor` changes.
+    public var onThemeColorChange: ((NSColor?) -> Void)?
+    /// Called whenever pull-to-refresh visual progress or refreshing state changes.
+    public var onPullVisualStateChange: ((PullToRefreshVisualState, Bool) -> Void)?
+    /// Called when the web view commits a main-frame navigation.
+    public var onDidCommitNavigation: (() -> Void)?
+    /// Called when the web view finishes a main-frame navigation.
+    public var onDidFinishNavigation: (() -> Void)?
+    /// Called when an external URL should open in the system browser. Defaults to `NSWorkspace.shared.open`.
+    public var onExternalOpenURL: (URL) -> Void
+    /// Called when Minimal mode and Hide Composer are automatically restored after completing a sign-in flow.
+    public var onPostLoginStateRestored: ((Bool, Bool) -> Void)?
+    /// Called when WebKit opens a child in-app window (`window.open`, `target="_blank"`, or "Open Link in New Window").
+    public var onCreateChildWindow: ((MinimalXWebEngine, WKWindowFeatures) -> Void)?
+    /// Called when the user Command-clicks an internal X link to open it in a new identical window.
+    public var onOpenURLInNewWindow: ((URL) -> Void)?
+    /// Called when `window.close()` requests closing this engine's window.
+    public var onCloseRequested: (() -> Void)?
+
+    private let options: MinimalXEngineOptions
+    private let compiledRuleList: WKContentRuleList?
+    private var popupControllers: [MinimalXPopupWindowController] = []
+    private var observations: [NSKeyValueObservation] = []
+    private var healthCheckTask: Task<Void, Never>?
+    private var stallWatchdogTask: Task<Void, Never>?
+    /// URL already retried once after X stalled on its splash; a second stall shows a banner instead.
+    private var stallRetriedURL: String?
+    /// Performs the cache-bypassing recovery reload (tests replace it to avoid network loads).
+    var stallReloadHandler: ((WKWebView) -> Void) = { webView in
+        webView.reloadFromOrigin()
+    }
+    private var pullRefreshTimeoutTask: Task<Void, Never>?
+    private var pullTracker = PullToRefreshTracker()
+    private var bannerDismissedForURL: String?
+    private var sawAuthOrSignedOutFlow: Bool = false
+    /// While a sign-in flow is in progress, document-start scripts and the bridge are preloaded with
+    /// Minimal mode and Hide Composer on, so the first logged-in page paints in its final state.
+    /// The public flags are committed only once a logged-in page is confirmed.
+    private var postLoginPreloadArmed: Bool = false
+    private var effectiveMinimalEnabled: Bool { isMinimalModeEnabled || postLoginPreloadArmed }
+    private var effectiveHideComposer: Bool { hideInlineComposer || postLoginPreloadArmed }
+    private weak var userContentController: WKUserContentController?
+
+    /// Builds a ready-to-navigate `MinimalXWebEngine` with compiled `WKContentRuleList` and bridge scripts.
+    public static func make(
+        frame: NSRect = NSRect(x: 0, y: 0, width: 760, height: 920),
+        websiteDataStore: WKWebsiteDataStore = .default(),
+        ruleListStore: WKContentRuleListStore? = nil,
+        resourceLoader: MinimalXResourceLoader = MinimalXResourceLoader(),
+        options: MinimalXEngineOptions = MinimalXEngineOptions(),
+        onExternalOpenURL: @escaping (URL) -> Void = { url in
+            NSWorkspace.shared.open(url)
+        }
+    ) async throws -> MinimalXWebEngine {
+        let assets = try resourceLoader.loadAssets()
+
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = websiteDataStore
+        configuration.applicationNameForUserAgent = UserAgentProvider.safariApplicationNameForUserAgent()
+        configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
+        configuration.preferences.isElementFullscreenEnabled = true
+        configuration.defaultWebpagePreferences.allowsContentJavaScript = true
+
+        let contentController = WKUserContentController()
+        let activeRuleStore = ruleListStore ?? WKContentRuleListStore.default()
+        var compiledRuleList: WKContentRuleList?
+        var ruleListInstalled = false
+        var ruleCompileWarning: String?
+
+        if let activeRuleStore {
+            do {
+                let compiled = try await compileRuleList(
+                    in: activeRuleStore,
+                    identifier: options.ruleListIdentifier,
+                    json: assets.ruleListJSON
+                )
+                contentController.add(compiled)
+                compiledRuleList = compiled
+                ruleListInstalled = true
+            } catch {
+                ruleCompileWarning = "Could not compile content rules; showing Full X."
+                logger.error("Failed to compile WKContentRuleList: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+
+        let initialConfigScriptSource = makeInitialConfigScript(
+            minimalEnabled: options.initialMinimalModeEnabled && ruleListInstalled,
+            hideComposer: options.initialHideInlineComposer,
+            layoutCSS: assets.layoutCSS,
+            provisionalMaxMs: options.provisionalMaxMs
+        )
+        contentController.addUserScript(
+            WKUserScript(
+                source: initialConfigScriptSource,
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: true,
+                in: .defaultClient
+            )
+        )
+        contentController.addUserScript(
+            WKUserScript(
+                source: assets.bridgeScript,
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: true,
+                in: .defaultClient
+            )
+        )
+
+        configuration.userContentController = contentController
+
+        let webView = MinimalXWebView(frame: frame, configuration: configuration)
+        webView.allowsBackForwardNavigationGestures = true
+        webView.isInspectable = options.isInspectable
+
+        let engine = MinimalXWebEngine(
+            webView: webView,
+            websiteDataStore: websiteDataStore,
+            assets: assets,
+            compiledRuleList: compiledRuleList,
+            options: options,
+            contentRuleListInstalled: ruleListInstalled,
+            userContentController: contentController,
+            onExternalOpenURL: onExternalOpenURL
+        )
+
+        let weakProxy = WeakScriptMessageHandler(target: engine)
+        contentController.add(weakProxy, contentWorld: .defaultClient, name: Self.messageHandlerName)
+
+        webView.navigationDelegate = engine
+        webView.uiDelegate = engine
+        webView.onScrollWheelSample = { [weak engine] sample in
+            engine?.handleScrollWheelSample(sample)
+        }
+        engine.installObservers()
+
+        if let warning = ruleCompileWarning {
+            engine.isMinimalModeEnabled = false
+            engine.revealGate.revealImmediately(reason: "ruleCompileFailed")
+            engine.updateBanner(.resourceWarning(warning))
+        }
+
+        return engine
+    }
+
+    /// Synchronously builds a full child `MinimalXWebEngine` for a WebKit-supplied `WKWebViewConfiguration`
+    /// (preserving `window.opener` and the shared persistent session while isolating its own user content controller).
+    public func makeChildEngine(
+        configuration: WKWebViewConfiguration,
+        frame: NSRect = NSRect(x: 0, y: 0, width: 500, height: 900),
+        startCovered: Bool = false
+    ) -> MinimalXWebEngine {
+        var childOptions = options
+        childOptions.initialMinimalModeEnabled = isMinimalModeEnabled
+        childOptions.initialHideInlineComposer = hideInlineComposer
+        childOptions.isInspectable = webView.isInspectable
+        childOptions.startCovered = startCovered
+
+        let childContentController = WKUserContentController()
+        if let compiledRuleList {
+            childContentController.add(compiledRuleList)
+        }
+        let ruleListInstalled = compiledRuleList != nil
+        let initialConfigScriptSource = Self.makeInitialConfigScript(
+            minimalEnabled: childOptions.initialMinimalModeEnabled && ruleListInstalled,
+            hideComposer: childOptions.initialHideInlineComposer,
+            layoutCSS: assets.layoutCSS,
+            provisionalMaxMs: childOptions.provisionalMaxMs
+        )
+        childContentController.addUserScript(
+            WKUserScript(
+                source: initialConfigScriptSource,
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: true,
+                in: .defaultClient
+            )
+        )
+        childContentController.addUserScript(
+            WKUserScript(
+                source: assets.bridgeScript,
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: true,
+                in: .defaultClient
+            )
+        )
+        configuration.userContentController = childContentController
+
+        let childWebView = MinimalXWebView(frame: frame, configuration: configuration)
+        childWebView.allowsBackForwardNavigationGestures = true
+        childWebView.isInspectable = childOptions.isInspectable
+
+        let childEngine = MinimalXWebEngine(
+            webView: childWebView,
+            websiteDataStore: configuration.websiteDataStore,
+            assets: assets,
+            compiledRuleList: compiledRuleList,
+            options: childOptions,
+            contentRuleListInstalled: ruleListInstalled,
+            userContentController: childContentController,
+            onExternalOpenURL: onExternalOpenURL
+        )
+
+        let weakProxy = WeakScriptMessageHandler(target: childEngine)
+        childContentController.add(weakProxy, contentWorld: .defaultClient, name: Self.messageHandlerName)
+
+        childWebView.navigationDelegate = childEngine
+        childWebView.uiDelegate = childEngine
+        childWebView.onScrollWheelSample = { [weak childEngine] sample in
+            childEngine?.handleScrollWheelSample(sample)
+        }
+        childEngine.installObservers()
+        return childEngine
+    }
+
+    private init(
+        webView: MinimalXWebView,
+        websiteDataStore: WKWebsiteDataStore,
+        assets: MinimalXResourceLoader.Assets,
+        compiledRuleList: WKContentRuleList?,
+        options: MinimalXEngineOptions,
+        contentRuleListInstalled: Bool,
+        userContentController: WKUserContentController,
+        onExternalOpenURL: @escaping (URL) -> Void
+    ) {
+        self.webView = webView
+        self.websiteDataStore = websiteDataStore
+        self.assets = assets
+        self.compiledRuleList = compiledRuleList
+        self.options = options
+        self.revealGate = RevealGate(
+            startCovered: options.startCovered,
+            capAfterCommit: options.revealCapAfterCommit,
+            absoluteCap: options.revealAbsoluteCap,
+            composerGrace: options.revealComposerGrace
+        )
+        self.isMinimalModeEnabled = options.initialMinimalModeEnabled && contentRuleListInstalled
+        self.hideInlineComposer = options.initialHideInlineComposer
+        self.contentRuleListInstalled = contentRuleListInstalled
+        self.userContentController = userContentController
+        self.onExternalOpenURL = onExternalOpenURL
+        super.init()
+        self.revealGate.onRevealChange = { [weak self] covered, reason in
+            guard let self else { return }
+            if !covered {
+                self.finishPullRefreshIndicator()
+            }
+            self.onRevealChange?(covered, reason)
+            self.onStateChange?()
+        }
+    }
+
+    public func tearDown() {
+        healthCheckTask?.cancel()
+        healthCheckTask = nil
+        stallWatchdogTask?.cancel()
+        stallWatchdogTask = nil
+        pullRefreshTimeoutTask?.cancel()
+        pullRefreshTimeoutTask = nil
+        revealGate.cancelTimers()
+        observations.removeAll()
+        for popup in popupControllers {
+            popup.closeAndRelease()
+        }
+        popupControllers.removeAll()
+        webView.onScrollWheelSample = nil
+        userContentController?.removeScriptMessageHandler(
+            forName: Self.messageHandlerName,
+            contentWorld: .defaultClient
+        )
+        webView.navigationDelegate = nil
+        webView.uiDelegate = nil
+    }
+
+    // MARK: - Navigation & Mode Controls
+
+    /// Arms or refreshes the reveal curtain for an upcoming main-frame load or reload.
+    public func beginCoveredNavigation() {
+        if revealGate.isContentCovered {
+            revealGate.startColdLoad()
+        } else if effectiveMinimalEnabled {
+            revealGate.armForLoad()
+        }
+    }
+
+    public func loadHome() {
+        bannerDismissedForURL = nil
+        updateBanner(.none)
+        beginCoveredNavigation()
+        webView.load(URLRequest(url: XURLPolicy.homeURL))
+    }
+
+    public func loadURL(_ url: URL) {
+        bannerDismissedForURL = nil
+        updateBanner(.none)
+        if XURLPolicy.isMinimalModeEligible(url: url) {
+            beginCoveredNavigation()
+        }
+        webView.load(URLRequest(url: url))
+    }
+
+    /// Seeds X's `night_mode=2` cookie only when absent and dark mode is active, then loads `/home`.
+    public func loadHomeEnsuringThemeCookie(resolvedDark: Bool) async {
+        _ = await XThemeCookieManager.seedNightModeCookieIfMissing(
+            in: websiteDataStore.httpCookieStore,
+            resolvedDark: resolvedDark
+        )
+        loadHome()
+    }
+
+    /// Seeds X's `night_mode=2` cookie only when absent and dark mode is active, then loads `url`.
+    public func loadURLEnsuringThemeCookie(_ url: URL, resolvedDark: Bool) async {
+        _ = await XThemeCookieManager.seedNightModeCookieIfMissing(
+            in: websiteDataStore.httpCookieStore,
+            resolvedDark: resolvedDark
+        )
+        loadURL(url)
+    }
+
+    /// Explicitly updates X's `night_mode` cookie after a user Appearance menu change and reloads.
+    public func updateAppearanceCookieAndReload(resolvedDark: Bool) async {
+        await XThemeCookieManager.writeNightModeCookie(
+            in: websiteDataStore.httpCookieStore,
+            resolvedDark: resolvedDark
+        )
+        refreshFeed()
+    }
+
+    /// Updates X's `night_mode` cookie quietly (for OS theme changes in System mode, applied on next refresh).
+    public func updateAppearanceCookieOnly(resolvedDark: Bool) async {
+        await XThemeCookieManager.writeNightModeCookie(
+            in: websiteDataStore.httpCookieStore,
+            resolvedDark: resolvedDark
+        )
+    }
+
+    public func reload() {
+        refreshFeed()
+    }
+
+    /// Performs a clean reload tracked by the pull-to-refresh indicator with a 6-second timeout cap.
+    public func refreshFeed() {
+        bannerDismissedForURL = nil
+        startPullRefreshIndicator()
+        if webView.url == nil {
+            loadHome()
+        } else {
+            beginCoveredNavigation()
+            webView.reload()
+        }
+    }
+
+    /// Opens X notifications through X's own in-page router when its link exists (instant, no full reload),
+    /// falling back to a full load.
+    public func openNotifications() async {
+        let switched = try? await webView.evaluateJavaScript(
+            "globalThis.__minimalXBridge && globalThis.__minimalXBridge.navigateInApp ? globalThis.__minimalXBridge.navigateInApp('/notifications') : false",
+            in: nil,
+            contentWorld: .defaultClient
+        ) as? Bool
+        Self.logger.notice("Notifications opened via \(switched == true ? "in-app router" : "full load", privacy: .public)")
+        if switched != true {
+            loadURL(XURLPolicy.notificationsURL)
+        }
+    }
+
+    /// Refreshes after user inactivity unless that could lose work or interrupt a flow.
+    /// Returns the blocking reason, or nil when the refresh started.
+    @discardableResult
+    public func refreshIfIdleSafe() async -> String? {
+        guard let url = currentURL else { return "noPage" }
+        switch XURLPolicy.classify(url) {
+        case .authOrChallenge, .external, .blocked:
+            return "route"
+        case .minimalHome, .minimalThread, .minimalBrowse, .overlayOnX, .standardX:
+            break
+        }
+        // Settings forms can hold unsaved choices; never reload them unattended.
+        let path = url.path.lowercased()
+        if path == "/settings" || path.hasPrefix("/settings/") {
+            return "route"
+        }
+        if isLoading || isPullRefreshing || revealGate.isContentCovered {
+            return "busy"
+        }
+        if lastPageState?.authOrChallengeDetected == true {
+            return "auth"
+        }
+        let blocker = try? await webView.evaluateJavaScript(
+            "globalThis.__minimalXBridge && globalThis.__minimalXBridge.idleRefreshBlocker ? globalThis.__minimalXBridge.idleRefreshBlocker() : ''",
+            in: nil,
+            contentWorld: .defaultClient
+        ) as? String
+        if let blocker, !blocker.isEmpty {
+            return blocker
+        }
+        refreshFeed()
+        return nil
+    }
+
+    /// Context-aware Home action:
+    /// - On `/home` and scrolled down: smooth-scroll to top.
+    /// - On `/home` and already at top: refresh feed.
+    /// - Elsewhere: jump back to nearest `/home` history entry to preserve scroll position, else load `/home`.
+    public func smartHome() {
+        if XURLPolicy.isHomeFeed(url: currentURL) {
+            if isAtTop {
+                refreshFeed()
+            } else {
+                Task { [weak self] in
+                    await self?.scrollToTopSmart()
+                }
+            }
+            return
+        }
+
+        if let homeItem = webView.backForwardList.backList.reversed().first(where: { XURLPolicy.isHomeFeed(url: $0.url) }) {
+            webView.go(to: homeItem)
+            return
+        }
+
+        loadHome()
+    }
+
+    public func scrollToTopSmart() async {
+        _ = try? await webView.evaluateJavaScript(
+            "globalThis.__minimalXBridge ? globalThis.__minimalXBridge.scrollToTopSmart() : window.scrollTo({ top: 0, behavior: 'smooth' });",
+            in: nil,
+            contentWorld: .defaultClient
+        )
+    }
+
+    public func pauseAllMedia() async {
+        _ = try? await webView.evaluateJavaScript(
+            "globalThis.__minimalXBridge ? globalThis.__minimalXBridge.pauseAllMedia() : 0;",
+            in: nil,
+            contentWorld: .defaultClient
+        )
+    }
+
+    public func goBack() {
+        if webView.canGoBack {
+            webView.goBack()
+        }
+    }
+
+    public func goForward() {
+        if webView.canGoForward {
+            webView.goForward()
+        }
+    }
+
+    public func setMinimalModeEnabled(_ enabled: Bool) {
+        let effective = enabled && contentRuleListInstalled
+        isMinimalModeEnabled = effective
+        bannerDismissedForURL = nil
+        if !effective {
+            healthCheckTask?.cancel()
+            healthCheckTask = nil
+            if case .layoutDriftOffer = bannerState {
+                updateBanner(.none)
+            }
+            revealGate.revealImmediately(reason: "minimalDisabled")
+        }
+        reinstallUserScripts()
+        Task { [weak self] in
+            await self?.pushConfigurationToBridge()
+            self?.scheduleHealthCheckIfNeeded()
+        }
+        onStateChange?()
+    }
+
+    public func setHideInlineComposer(_ hidden: Bool) {
+        hideInlineComposer = hidden
+        reinstallUserScripts()
+        let revealComposer = !hidden && XURLPolicy.isHomeFeed(url: currentURL)
+        Task { [weak self] in
+            let state = await self?.pushConfigurationToBridge()
+            // The inline composer sits above the timeline: bring it into view when the user shows it.
+            if revealComposer, state?.atTop == false {
+                await self?.scrollToTopSmart()
+            }
+        }
+        onStateChange?()
+    }
+
+    public func dismissBanner() {
+        bannerDismissedForURL = currentURL?.absoluteString ?? ""
+        updateBanner(.none)
+    }
+
+    public func applyAppearance(isDark: Bool, themeColor: NSColor? = nil) {
+        webView.underPageBackgroundColor = themeColor ?? (isDark ? .black : .white)
+    }
+
+    /// Clears all persisted web storage for this store, optionally re-seeding dark `night_mode` and reloading `/home`.
+    public func clearLocalSession(reloadAfterClear: Bool = true, reseedDarkCookie: Bool = false) async {
+        healthCheckTask?.cancel()
+        healthCheckTask = nil
+        finishPullRefreshIndicator()
+        for popup in popupControllers {
+            popup.closeAndRelease()
+        }
+        popupControllers.removeAll()
+
+        let dataTypes = WKWebsiteDataStore.allWebsiteDataTypes()
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            websiteDataStore.removeData(ofTypes: dataTypes, modifiedSince: .distantPast) {
+                continuation.resume()
+            }
+        }
+
+        if reseedDarkCookie {
+            _ = await XThemeCookieManager.seedNightModeCookieIfMissing(
+                in: websiteDataStore.httpCookieStore,
+                resolvedDark: true
+            )
+        }
+
+        lastPageState = nil
+        isAtTop = true
+        noteAuthOrSignedOutFlow()
+        bannerDismissedForURL = nil
+        updateBanner(.none)
+        onStateChange?()
+        if reloadAfterClear {
+            loadHome()
+        }
+    }
+
+    /// Evaluates the isolated-world bridge immediately and returns the latest structured page state.
+    @discardableResult
+    public func evaluateMinimalBridge(trigger: String = "native") async -> MinimalXPageState? {
+        let escapedTrigger = jsonEncodeString(trigger)
+        let script = "globalThis.__minimalXBridge ? globalThis.__minimalXBridge.evaluate(\(escapedTrigger)) : null;"
+        return await runBridgeScript(script)
+    }
+
+    /// Pushes updated minimal/composer settings to the active page without reloading.
+    @discardableResult
+    public func pushConfigurationToBridge() async -> MinimalXPageState? {
+        let configLiteral = Self.jsonConfigObject(
+            minimalEnabled: effectiveMinimalEnabled,
+            hideComposer: effectiveHideComposer,
+            layoutCSS: assets.layoutCSS,
+            provisionalMaxMs: options.provisionalMaxMs
+        )
+        let script = "globalThis.__minimalXBridge ? globalThis.__minimalXBridge.configure(\(configLiteral)) : null;"
+        return await runBridgeScript(script)
+    }
+
+    // MARK: - Private Bridge & Observation Helpers
+
+    private func installObservers() {
+        observations = [
+            webView.observe(\.url, options: [.initial, .new]) { [weak self] _, _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.handleObservedURLChange(self.webView.url)
+                }
+            },
+            webView.observe(\.isLoading, options: [.initial, .new]) { [weak self] _, _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.isLoading = self.webView.isLoading
+                    self.onStateChange?()
+                }
+            },
+            webView.observe(\.canGoBack, options: [.initial, .new]) { [weak self] _, _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.canGoBack = self.webView.canGoBack
+                    self.onStateChange?()
+                }
+            },
+            webView.observe(\.canGoForward, options: [.initial, .new]) { [weak self] _, _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.canGoForward = self.webView.canGoForward
+                    self.onStateChange?()
+                }
+            },
+            webView.observe(\.estimatedProgress, options: [.initial, .new]) { [weak self] _, _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.estimatedProgress = self.webView.estimatedProgress
+                    self.onStateChange?()
+                }
+            },
+            webView.observe(\.themeColor, options: [.initial, .new]) { [weak self] _, _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let nextColor = self.webView.themeColor
+                    if self.pageThemeColor != nextColor {
+                        self.pageThemeColor = nextColor
+                        self.onThemeColorChange?(nextColor)
+                        self.onStateChange?()
+                    }
+                }
+            },
+        ]
+    }
+
+    private func handleScrollWheelSample(_ sample: ScrollWheelSample) {
+        let context = PullToRefreshContext(
+            atTop: isAtTop,
+            isRefreshing: isPullRefreshing,
+            isDialogOpen: lastPageState?.hasOpenDialog ?? false,
+            isAllowedRoute: XURLPolicy.isPullToRefreshEligible(url: currentURL)
+        )
+        let events = pullTracker.observe(sample, context: context)
+        for event in events {
+            switch event {
+            case .didArm:
+                NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
+            case .stateChanged(let visual):
+                onPullVisualStateChange?(visual, isPullRefreshing)
+            case .didTriggerRefresh:
+                refreshFeed()
+            }
+        }
+    }
+
+    private func startPullRefreshIndicator() {
+        pullRefreshTimeoutTask?.cancel()
+        isPullRefreshing = true
+        onPullVisualStateChange?(.idle, true)
+        pullRefreshTimeoutTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.finishPullRefreshIndicator()
+        }
+    }
+
+    private func finishPullRefreshIndicator() {
+        pullRefreshTimeoutTask?.cancel()
+        pullRefreshTimeoutTask = nil
+        if isPullRefreshing {
+            isPullRefreshing = false
+            onPullVisualStateChange?(pullTracker.visualState, false)
+        }
+    }
+
+    private func reinstallUserScripts() {
+        guard let contentController = userContentController else { return }
+        contentController.removeAllUserScripts()
+        let configSource = Self.makeInitialConfigScript(
+            minimalEnabled: effectiveMinimalEnabled,
+            hideComposer: effectiveHideComposer,
+            layoutCSS: assets.layoutCSS,
+            provisionalMaxMs: options.provisionalMaxMs
+        )
+        contentController.addUserScript(
+            WKUserScript(
+                source: configSource,
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: true,
+                in: .defaultClient
+            )
+        )
+        contentController.addUserScript(
+            WKUserScript(
+                source: assets.bridgeScript,
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: true,
+                in: .defaultClient
+            )
+        )
+    }
+
+    private var canAutoRestoreAfterLogin: Bool {
+        options.autoRestoreMinimalAfterLogin
+            && contentRuleListInstalled
+            && (!isMinimalModeEnabled || !hideInlineComposer)
+    }
+
+    /// Records a logout/auth/signed-out flow and preloads the post-login minimal state at document-start,
+    /// so the page reached after sign-in (full load or SPA navigation) never paints X chrome first.
+    private func noteAuthOrSignedOutFlow() {
+        sawAuthOrSignedOutFlow = true
+        guard !postLoginPreloadArmed, canAutoRestoreAfterLogin else { return }
+        postLoginPreloadArmed = true
+        reinstallUserScripts()
+        Task { [weak self] in
+            await self?.pushConfigurationToBridge()
+        }
+    }
+
+    private func restoreMinimalModeAfterLoginIfNeeded() -> Bool {
+        let wasArmed = postLoginPreloadArmed
+        postLoginPreloadArmed = false
+        guard sawAuthOrSignedOutFlow, canAutoRestoreAfterLogin else {
+            if wasArmed {
+                reinstallUserScripts()
+            }
+            return false
+        }
+        isMinimalModeEnabled = true
+        hideInlineComposer = true
+        bannerDismissedForURL = nil
+        if !wasArmed {
+            reinstallUserScripts()
+        }
+        onPostLoginStateRestored?(true, true)
+        return true
+    }
+
+    private func handleObservedURLChange(_ url: URL?) {
+        let previous = currentURL?.absoluteString
+        currentURL = url
+
+        if previous != url?.absoluteString {
+            bannerDismissedForURL = nil
+        }
+
+        if let url {
+            switch XURLPolicy.classify(url) {
+            case .authOrChallenge:
+                noteAuthOrSignedOutFlow()
+                healthCheckTask?.cancel()
+                healthCheckTask = nil
+                if case .layoutDriftOffer = bannerState {
+                    updateBanner(.none)
+                } else if case .authHint = bannerState {
+                    updateBanner(.none)
+                }
+            case .minimalHome:
+                if case .authHint = bannerState {
+                    updateBanner(.none)
+                }
+                scheduleHealthCheckIfNeeded()
+            case .minimalThread, .minimalBrowse, .overlayOnX:
+                healthCheckTask?.cancel()
+                healthCheckTask = nil
+                if case .layoutDriftOffer = bannerState {
+                    updateBanner(.none)
+                } else if case .authHint = bannerState {
+                    updateBanner(.none)
+                }
+            case .standardX:
+                if url.path.isEmpty || url.path == "/" {
+                    noteAuthOrSignedOutFlow()
+                }
+                healthCheckTask?.cancel()
+                healthCheckTask = nil
+                if case .layoutDriftOffer = bannerState {
+                    updateBanner(.none)
+                } else if case .authHint = bannerState {
+                    updateBanner(.none)
+                }
+            case .external, .blocked:
+                healthCheckTask?.cancel()
+                healthCheckTask = nil
+                if case .layoutDriftOffer = bannerState {
+                    updateBanner(.none)
+                } else if case .authHint = bannerState {
+                    updateBanner(.none)
+                }
+            }
+        }
+
+        Task { [weak self] in
+            await self?.pushConfigurationToBridge()
+        }
+        onStateChange?()
+    }
+
+    private func runBridgeScript(_ script: String) async -> MinimalXPageState? {
+        do {
+            let result = try await webView.evaluateJavaScript(script, in: nil, contentWorld: .defaultClient)
+            if let dictionary = result as? [String: Any],
+               let parsed = MinimalXPageState.parse(from: dictionary) {
+                applyPageState(parsed)
+                return parsed
+            }
+        } catch {
+            Self.logger.debug("Bridge evaluation skipped: \(error.localizedDescription, privacy: .public)")
+        }
+        return lastPageState
+    }
+
+    private func applyPageState(_ state: MinimalXPageState) {
+        lastPageState = state
+        isAtTop = state.atTop
+
+        let stateURL = URL(string: state.url)
+        let isAuthOrRoot: (URL?) -> Bool = { url in
+            guard let url else { return false }
+            let kind = XURLPolicy.classify(url)
+            return kind == .authOrChallenge || (kind == .standardX && (url.path.isEmpty || url.path == "/"))
+        }
+        let isEligibleNow = XURLPolicy.isMinimalModeEligible(url: stateURL)
+            && XURLPolicy.isMinimalModeEligible(url: currentURL)
+
+        if isAuthOrRoot(stateURL)
+            || isAuthOrRoot(currentURL)
+            || state.authOrChallengeDetected
+            || state.reason == .notLoggedIn
+            || state.hasSignedOutMarker {
+            noteAuthOrSignedOutFlow()
+        } else if isEligibleNow && state.hasLoggedInMarker && state.hasPrimaryColumn {
+            if restoreMinimalModeAfterLoginIfNeeded() {
+                Task { [weak self] in
+                    await self?.pushConfigurationToBridge()
+                }
+            }
+            sawAuthOrSignedOutFlow = false
+        }
+
+        revealGate.handlePageState(
+            state,
+            currentURL: currentURL,
+            minimalModeEnabled: effectiveMinimalEnabled,
+            hideComposer: effectiveHideComposer
+        )
+
+        if state.authOrChallengeDetected {
+            if !revealGate.isContentCovered {
+                finishPullRefreshIndicator()
+            }
+            if case .authHint = bannerState {
+                updateBanner(.none)
+            }
+        } else if state.minimalActive && state.tweetCount > 0 {
+            if !revealGate.isContentCovered {
+                finishPullRefreshIndicator()
+            }
+            healthCheckTask?.cancel()
+            healthCheckTask = nil
+            if case .layoutDriftOffer = bannerState {
+                updateBanner(.none)
+            } else if case .authHint = bannerState {
+                updateBanner(.none)
+            }
+        } else if state.reason == .notLoggedIn {
+            if !revealGate.isContentCovered {
+                finishPullRefreshIndicator()
+            }
+            healthCheckTask?.cancel()
+            healthCheckTask = nil
+        } else if !isLoading && !XURLPolicy.isHomeFeed(url: currentURL) && !revealGate.isContentCovered {
+            finishPullRefreshIndicator()
+        }
+
+        Self.logger.debug(
+            "State trigger=\(state.trigger, privacy: .public) active=\(state.minimalActive) reason=\(state.reason.rawValue, privacy: .public) tweets=\(state.tweetCount) composerHidden=\(state.composerHidden)"
+        )
+        onStateChange?()
+    }
+
+    // MARK: - Stalled Load Recovery
+
+    /// X occasionally stays on its splash logo after a full load (stale cached app code). Detect that
+    /// state after a quiet period, reload once bypassing caches, and surface a banner if it repeats.
+    private func scheduleStallWatchdog() {
+        stallWatchdogTask?.cancel()
+        stallWatchdogTask = nil
+        let timeout = options.stallTimeoutSeconds
+        guard timeout > 0, XURLPolicy.isMinimalModeEligible(url: currentURL) else { return }
+        stallWatchdogTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+            guard !Task.isCancelled, let self else { return }
+            await self.checkForStalledLoad()
+        }
+    }
+
+    private func checkForStalledLoad() async {
+        guard let url = currentURL, XURLPolicy.isMinimalModeEligible(url: url) else { return }
+        guard let state = await evaluateMinimalBridge(trigger: "stall-check") else { return }
+        let stalled = !state.hasPrimaryColumn
+            && !state.hasLoggedInMarker
+            && !state.hasSignedOutMarker
+            && !state.authOrChallengeDetected
+        let key = url.absoluteString
+        guard stalled else {
+            if stallRetriedURL == key {
+                stallRetriedURL = nil
+            }
+            return
+        }
+        if stallRetriedURL != key {
+            stallRetriedURL = key
+            Self.logger.notice("X stalled on splash at \(url.path, privacy: .private); reloading from origin")
+            beginCoveredNavigation()
+            stallReloadHandler(webView)
+        } else {
+            Self.logger.notice("X stalled again at \(url.path, privacy: .private); showing reload banner")
+            revealGate.revealImmediately(reason: "stalled")
+            updateBanner(.navigationError("X did not finish loading this page."))
+        }
+    }
+
+    private func scheduleHealthCheckIfNeeded() {
+        healthCheckTask?.cancel()
+        healthCheckTask = nil
+
+        guard isMinimalModeEnabled,
+              options.healthCheckDelaySeconds > 0,
+              XURLPolicy.isHomeFeed(url: currentURL) else {
+            return
+        }
+
+        let delay = options.healthCheckDelaySeconds
+        healthCheckTask = Task { [weak self] in
+            let nanoseconds = UInt64(max(0.05, delay) * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: nanoseconds)
+            guard !Task.isCancelled, let self else { return }
+            await self.performHealthCheck()
+        }
+    }
+
+    private func performHealthCheck() async {
+        guard isMinimalModeEnabled, XURLPolicy.isHomeFeed(url: currentURL) else {
+            return
+        }
+        guard let state = await evaluateMinimalBridge(trigger: "health-check") else {
+            return
+        }
+
+        if state.authOrChallengeDetected || state.reason == .notLoggedIn {
+            return
+        }
+
+        if state.hasLoggedInMarker && !state.hasPrimaryColumn {
+            updateBanner(
+                .layoutDriftOffer("X layout did not match minimal rules. Showing Full X until layout recovers.")
+            )
+            return
+        }
+
+        if state.minimalActive && state.tweetCount == 0 {
+            updateBanner(
+                .layoutDriftOffer("Feed posts have not appeared yet. Switch to Full X or reload if X changed its layout.")
+            )
+        }
+    }
+
+    private func updateBanner(_ next: MinimalXBannerState) {
+        guard bannerState != next else { return }
+        bannerState = next
+        onBannerChange?(next)
+        onStateChange?()
+    }
+
+    private static func compileRuleList(
+        in store: WKContentRuleListStore,
+        identifier: String,
+        json: String
+    ) async throws -> WKContentRuleList {
+        try await withCheckedThrowingContinuation { continuation in
+            store.compileContentRuleList(forIdentifier: identifier, encodedContentRuleList: json) { ruleList, error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else if let ruleList {
+                    continuation.resume(returning: ruleList)
+                } else {
+                    continuation.resume(
+                        throwing: MinimalXResourceError.unreadableResource(
+                            path: identifier,
+                            reason: "WKContentRuleListStore returned neither a rule list nor an error."
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    private static func makeInitialConfigScript(
+        minimalEnabled: Bool,
+        hideComposer: Bool,
+        layoutCSS: String,
+        provisionalMaxMs: Int
+    ) -> String {
+        let literal = jsonConfigObject(
+            minimalEnabled: minimalEnabled,
+            hideComposer: hideComposer,
+            layoutCSS: layoutCSS,
+            provisionalMaxMs: provisionalMaxMs
+        )
+        return "globalThis.__minimalXInitialConfig = \(literal);"
+    }
+
+    private static func jsonConfigObject(
+        minimalEnabled: Bool,
+        hideComposer: Bool,
+        layoutCSS: String,
+        provisionalMaxMs: Int
+    ) -> String {
+        let object: [String: Any] = [
+            "minimalEnabled": minimalEnabled,
+            "hideComposer": hideComposer,
+            "layoutCSS": layoutCSS,
+            "provisionalMaxMs": provisionalMaxMs,
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: object, options: []),
+              let json = String(data: data, encoding: .utf8) else {
+            return "{\"minimalEnabled\":false,\"hideComposer\":false,\"layoutCSS\":\"\",\"provisionalMaxMs\":0}"
+        }
+        return json
+    }
+
+    private func jsonEncodeString(_ value: String) -> String {
+        guard let data = try? JSONSerialization.data(withJSONObject: [value], options: []),
+              var encoded = String(data: data, encoding: .utf8),
+              encoded.count >= 2 else {
+            return "\"native\""
+        }
+        encoded.removeFirst()
+        encoded.removeLast()
+        return encoded
+    }
+}
+
+// MARK: - WKScriptMessageHandler
+
+extension MinimalXWebEngine: WKScriptMessageHandler {
+    public func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage
+    ) {
+        guard message.name == Self.messageHandlerName,
+              message.webView === self.webView,
+              message.frameInfo.isMainFrame,
+              let dictionary = message.body as? [String: Any] else {
+            return
+        }
+
+        if let kind = dictionary["kind"] as? String, kind == "scrollEdge" {
+            if let atTop = dictionary["atTop"] as? Bool, atTop != isAtTop {
+                isAtTop = atTop
+                onStateChange?()
+            }
+            return
+        }
+
+        guard let parsed = MinimalXPageState.parse(from: dictionary) else {
+            return
+        }
+        applyPageState(parsed)
+    }
+}
+
+// MARK: - WKNavigationDelegate
+
+extension MinimalXWebEngine: WKNavigationDelegate {
+    public func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void
+    ) {
+        let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
+        let isPopupWindow = webView !== self.webView
+        let decision = XURLPolicy.decideNavigation(
+            url: navigationAction.request.url,
+            isMainFrame: isMainFrame,
+            isPopupWindow: isPopupWindow
+        )
+
+        switch decision {
+        case .allowInApp:
+            if !isPopupWindow,
+               isMainFrame,
+               navigationAction.navigationType == .linkActivated,
+               navigationAction.modifierFlags.contains(.command),
+               let url = navigationAction.request.url,
+               let onOpenURLInNewWindow {
+                onOpenURLInNewWindow(url)
+                decisionHandler(.cancel)
+                return
+            }
+            decisionHandler(.allow)
+        case .openExternally(let url):
+            onExternalOpenURL(url)
+            decisionHandler(.cancel)
+        case .cancel:
+            decisionHandler(.cancel)
+        }
+    }
+
+    public func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        guard webView === self.webView else { return }
+        isAtTop = true
+        stallWatchdogTask?.cancel()
+        stallWatchdogTask = nil
+        if !effectiveMinimalEnabled && revealGate.isArmedForNextCommit {
+            revealGate.revealImmediately(reason: "minimalDisabled")
+        } else {
+            revealGate.handleDidCommit()
+        }
+        onDidCommitNavigation?()
+    }
+
+    public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard webView === self.webView else { return }
+        if case .navigationError = bannerState {
+            updateBanner(.none)
+        }
+        onDidFinishNavigation?()
+        Task { [weak self] in
+            await self?.pushConfigurationToBridge()
+            self?.scheduleHealthCheckIfNeeded()
+        }
+        scheduleStallWatchdog()
+    }
+
+    public func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        guard webView === self.webView else { return }
+        finishPullRefreshIndicator()
+        handleNavigationError(error)
+    }
+
+    public func webView(
+        _ webView: WKWebView,
+        didFailProvisionalNavigation navigation: WKNavigation!,
+        withError error: Error
+    ) {
+        guard webView === self.webView else { return }
+        finishPullRefreshIndicator()
+        handleNavigationError(error)
+    }
+
+    private func handleNavigationError(_ error: Error) {
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
+            return
+        }
+        if nsError.domain == "WebKitErrorDomain" && nsError.code == 102 {
+            // Frame load interrupted by policy change (e.g. external link opened in Safari).
+            return
+        }
+        updateBanner(.navigationError("Could not load X: \(error.localizedDescription)"))
+        revealGate.revealImmediately(reason: "navigationError")
+    }
+}
+
+// MARK: - WKUIDelegate
+
+extension MinimalXWebEngine: WKUIDelegate {
+    public func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        switch XURLPolicy.decidePopup(destinationURL: navigationAction.request.url) {
+        case .createPopupWindow:
+            if let onCreateChildWindow {
+                let startCovered = XURLPolicy.isMinimalModeEligible(url: navigationAction.request.url) && isMinimalModeEnabled
+                let childEngine = makeChildEngine(
+                    configuration: configuration,
+                    frame: NSRect(x: 0, y: 0, width: 500, height: 900),
+                    startCovered: startCovered
+                )
+                if startCovered {
+                    childEngine.beginCoveredNavigation()
+                }
+                onCreateChildWindow(childEngine, windowFeatures)
+                return childEngine.webView
+            }
+
+            let popup = MinimalXPopupWindowController(
+                configuration: configuration,
+                windowFeatures: windowFeatures,
+                navigationDelegate: self,
+                uiDelegate: self
+            ) { [weak self] closed in
+                self?.popupControllers.removeAll { $0 === closed }
+                self?.onStateChange?()
+            }
+            popupControllers.append(popup)
+            if options.presentPopupWindows {
+                popup.showWindow(nil)
+            }
+            onStateChange?()
+            return popup.webView
+
+        case .openExternally(let url):
+            onExternalOpenURL(url)
+            return nil
+
+        case .cancel:
+            return nil
+        }
+    }
+
+    public func webViewDidClose(_ webView: WKWebView) {
+        if webView === self.webView {
+            onCloseRequested?()
+            return
+        }
+        guard let popup = popupControllers.first(where: { $0.webView === webView }) else {
+            return
+        }
+        popup.closeAndRelease()
+    }
+
+    public func webView(
+        _ webView: WKWebView,
+        runJavaScriptAlertPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping @MainActor @Sendable () -> Void
+    ) {
+        let alert = NSAlert()
+        alert.messageText = XURLPolicy.dialogTitle(forFrameOrigin: frame.securityOrigin.protocol, host: frame.securityOrigin.host)
+        alert.informativeText = message
+        alert.addButton(withTitle: "OK")
+        if let window = webView.window {
+            alert.beginSheetModal(for: window) { _ in completionHandler() }
+        } else {
+            alert.runModal()
+            completionHandler()
+        }
+    }
+
+    public func webView(
+        _ webView: WKWebView,
+        runJavaScriptConfirmPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping @MainActor @Sendable (Bool) -> Void
+    ) {
+        let alert = NSAlert()
+        alert.messageText = XURLPolicy.dialogTitle(forFrameOrigin: frame.securityOrigin.protocol, host: frame.securityOrigin.host)
+        alert.informativeText = message
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Cancel")
+        if let window = webView.window {
+            alert.beginSheetModal(for: window) { response in
+                completionHandler(response == .alertFirstButtonReturn)
+            }
+        } else {
+            completionHandler(alert.runModal() == .alertFirstButtonReturn)
+        }
+    }
+
+    public func webView(
+        _ webView: WKWebView,
+        runJavaScriptTextInputPanelWithPrompt prompt: String,
+        defaultText: String?,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping @MainActor @Sendable (String?) -> Void
+    ) {
+        let alert = NSAlert()
+        alert.messageText = XURLPolicy.dialogTitle(forFrameOrigin: frame.securityOrigin.protocol, host: frame.securityOrigin.host)
+        alert.informativeText = prompt
+        let textField = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+        textField.stringValue = defaultText ?? ""
+        alert.accessoryView = textField
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Cancel")
+        if let window = webView.window {
+            alert.beginSheetModal(for: window) { response in
+                completionHandler(response == .alertFirstButtonReturn ? textField.stringValue : nil)
+            }
+        } else {
+            completionHandler(alert.runModal() == .alertFirstButtonReturn ? textField.stringValue : nil)
+        }
+    }
+
+    public func webView(
+        _ webView: WKWebView,
+        runOpenPanelWith parameters: WKOpenPanelParameters,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping @MainActor @Sendable ([URL]?) -> Void
+    ) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = parameters.allowsDirectories
+        panel.allowsMultipleSelection = parameters.allowsMultipleSelection
+        if let window = webView.window {
+            panel.beginSheetModal(for: window) { response in
+                completionHandler(response == .OK ? panel.urls : nil)
+            }
+        } else {
+            completionHandler(panel.runModal() == .OK ? panel.urls : nil)
+        }
+    }
+}

@@ -1,0 +1,112 @@
+[
+  {
+    "trigger": {
+      "url-filter": ".*",
+      "if-domain": ["*x.com", "*twitter.com"]
+    },
+    "action": {
+      "type": "css-display-none",
+      "selector": "html[data-xmin=\"on\"] header[role=\"banner\"]:not([data-xmin-has-dialog=\"true\"])"
+    }
+  },
+  {
+    "trigger": {
+      "url-filter": ".*",
+      "if-domain": ["*x.com", "*twitter.com"]
+    },
+    "action": {
+      "type": "css-display-none",
+      "selector": "html[data-xmin=\"on\"] [data-testid=\"sidebarColumn\"]:not([data-xmin-has-dialog=\"true\"])"
+    }
+  },
+  {
+    "trigger": {
+      "url-filter": ".*",
+      "if-domain": ["*x.com", "*twitter.com"]
+    },
+    "action": {
+      "type": "css-display-none",
+      "selector": "html[data-xmin=\"on\"] [data-testid=\"DMDrawer\"]:not([data-xmin-has-dialog=\"true\"])"
+    }
+  },
+  {
+    "trigger": {
+      "url-filter": ".*",
+      "if-domain": ["*x.com", "*twitter.com"]
+    },
+    "action": {
+      "type": "css-display-none",
+      "selector": "html[data-xmin=\"on\"] [data-testid=\"GrokDrawer\"]:not([data-xmin-has-dialog=\"true\"])"
+    }
+  },
+  {
+    "trigger": {
+      "url-filter": ".*",
+      "if-domain": ["*x.com", "*twitter.com"]
+    },
+    "action": {
+      "type": "css-display-none",
+      "selector": "html[data-xmin=\"on\"] [data-testid=\"GrokDrawerHeader\"]:not([data-xmin-has-dialog=\"true\"])"
+    }
+  },
+  {
+    "trigger": {
+      "url-filter": ".*",
+      "if-domain": ["*x.com", "*twitter.com"]
+    },
+    "action": {
+      "type": "css-display-none",
+      "selector": "html[data-xmin=\"on\"] nav a[href=\"/i/grok\"]:not([data-xmin-has-dialog=\"true\"])"
+    }
+  },
+  {
+    "trigger": {
+      "url-filter": ".*",
+      "if-domain": ["*x.com", "*twitter.com"]
+    },
+    "action": {
+      "type": "css-display-none",
+      "selector": "html[data-xmin=\"on\"] nav a[href^=\"/i/premium\"]:not([data-xmin-has-dialog=\"true\"])"
+    }
+  },
+  {
+    "trigger": {
+      "url-filter": ".*",
+      "if-domain": ["*x.com", "*twitter.com"]
+    },
+    "action": {
+      "type": "css-display-none",
+      "selector": "html[data-xmin=\"on\"] aside a[href^=\"/i/premium\"]:not([data-xmin-has-dialog=\"true\"])"
+    }
+  },
+  {
+    "trigger": {
+      "url-filter": ".*",
+      "if-domain": ["*x.com", "*twitter.com"]
+    },
+    "action": {
+      "type": "css-display-none",
+      "selector": "html[data-xmin=\"on\"] nav a[href^=\"/i/verified\"]:not([data-xmin-has-dialog=\"true\"])"
+    }
+  },
+  {
+    "trigger": {
+      "url-filter": ".*",
+      "if-domain": ["*x.com", "*twitter.com"]
+    },
+    "action": {
+      "type": "css-display-none",
+      "selector": "html[data-xmin=\"on\"] aside a[href^=\"/i/verified\"]:not([data-xmin-has-dialog=\"true\"])"
+    }
+  },
+  {
+    "trigger": {
+      "url-filter": ".*",
+      "if-domain": ["*x.com", "*twitter.com"]
+    },
+    "action": {
+      "type": "css-display-none",
+      "selector": "html[data-xmin-composer=\"hidden\"] [data-xmin-role=\"inline-composer\"]:not([data-xmin-has-dialog=\"true\"])"
+    }
+  }
+]

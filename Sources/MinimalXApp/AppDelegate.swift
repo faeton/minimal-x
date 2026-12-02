@@ -1,0 +1,137 @@
+import AppKit
+import MinimalXCore
+import WebKit
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private let preferences = MinimalXPreferences()
+    private let menuBuilder = MainMenuBuilder()
+    private var mainWindowController: MainWindowController?
+    private var secondaryWindowControllers: [MainWindowController] = []
+    private var keyWindowObserver: NSObjectProtocol?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        // Apply saved appearance (default: Dark) before creating any windows to prevent a light flash.
+        NSApp.appearance = preferences.appearance.nsAppearance()
+
+        let optionHeldAtLaunch = NSEvent.modifierFlags.contains(.option)
+        // Reopen every window from the previous run: the first snapshot drives the main window.
+        let savedWindows = preferences.windowSession
+        let mainSnapshot = savedWindows.first
+        let controller = MainWindowController(
+            preferences: preferences,
+            launchForcedFullX: optionHeldAtLaunch,
+            initialURL: mainSnapshot?.restorableURL,
+            restoredFrame: mainSnapshot.map { NSRectFromString($0.frame) },
+            isSecondary: false
+        )
+        mainWindowController = controller
+        configureWindowController(controller)
+
+        NSApp.mainMenu = menuBuilder.buildMainMenu()
+        menuBuilder.syncState(from: controller)
+
+        keyWindowObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeKeyNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self,
+                      let activeController = NSApp.keyWindow?.windowController as? MainWindowController else {
+                    return
+                }
+                self.menuBuilder.syncState(from: activeController)
+            }
+        }
+
+        controller.showWindow(nil)
+        for snapshot in savedWindows.dropFirst() {
+            presentSecondaryWindow(
+                existingEngine: nil,
+                initialURL: snapshot.restorableURL,
+                cascadeFrom: controller,
+                restoredFrame: NSRectFromString(snapshot.frame),
+                makeKey: false
+            )
+        }
+        controller.window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        saveWindowSession()
+    }
+
+    /// Saves every open window (main first) so the next launch reopens them at the same pages and frames.
+    private func saveWindowSession() {
+        let controllers = [mainWindowController].compactMap { $0 } + secondaryWindowControllers
+        preferences.windowSession = controllers.compactMap { $0.windowSnapshot() }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            mainWindowController?.showWindow(nil)
+            mainWindowController?.window?.makeKeyAndOrderFront(nil)
+        }
+        return true
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
+    private func configureWindowController(_ controller: MainWindowController) {
+        controller.onMenuStateNeedsUpdate = { [weak self, weak controller] in
+            guard let self, let controller else { return }
+            if NSApp.keyWindow == nil || NSApp.keyWindow === controller.window {
+                self.menuBuilder.syncState(from: controller)
+            }
+        }
+        controller.onOpenChildEngine = { [weak self] childEngine, _, parent in
+            self?.presentSecondaryWindow(
+                existingEngine: childEngine,
+                initialURL: nil,
+                cascadeFrom: parent
+            )
+        }
+        controller.onOpenURLInNewWindow = { [weak self] url, parent in
+            self?.presentSecondaryWindow(
+                existingEngine: nil,
+                initialURL: url,
+                cascadeFrom: parent
+            )
+        }
+    }
+
+    private func presentSecondaryWindow(
+        existingEngine: MinimalXWebEngine?,
+        initialURL: URL?,
+        cascadeFrom parent: MainWindowController,
+        restoredFrame: NSRect? = nil,
+        makeKey: Bool = true
+    ) {
+        let child = MainWindowController(
+            preferences: preferences,
+            launchForcedFullX: parent.isLaunchForcedFullX,
+            existingEngine: existingEngine,
+            initialURL: initialURL,
+            cascadeFrom: parent.window,
+            restoredFrame: restoredFrame,
+            isSecondary: true
+        ) { [weak self] closed in
+            self?.secondaryWindowControllers.removeAll { $0 === closed }
+            if let main = self?.mainWindowController {
+                self?.menuBuilder.syncState(from: main)
+            }
+        }
+        secondaryWindowControllers.append(child)
+        configureWindowController(child)
+        child.showWindow(nil)
+        if makeKey {
+            child.window?.makeKeyAndOrderFront(nil)
+            menuBuilder.syncState(from: child)
+        }
+    }
+}

@@ -1,0 +1,2235 @@
+import AppKit
+import Foundation
+import Testing
+import WebKit
+@testable import MinimalXCore
+
+/// Real WebKit integration tests hosting `MinimalXWebEngine` in an offscreen `NSWindow`
+/// against strict-CSP HTML fixtures matching X's DOM structure.
+@Suite("WebKit Minimal Mode Engine under Strict CSP", .serialized)
+@MainActor
+struct WebKitIntegrationTests {
+    @MainActor
+    private final class FixtureHarness {
+        let window: NSWindow
+        let engine: MinimalXWebEngine
+        let ruleStoreDirectory: URL
+        var externalOpenedURLs: [URL] = []
+        var stallReloadCount = 0
+
+        init(
+            options: MinimalXEngineOptions = MinimalXEngineOptions(
+                initialMinimalModeEnabled: true,
+                initialHideInlineComposer: true,
+                healthCheckDelaySeconds: 0.4,
+                isInspectable: false,
+                presentPopupWindows: false,
+                ruleListIdentifier: "local.minimalx.test.\(UUID().uuidString)"
+            )
+        ) async throws {
+            // Ensure AppKit is initialized for offscreen WebKit rendering in `swift test`.
+            _ = NSApplication.shared
+
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("minimalx-rules-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            self.ruleStoreDirectory = tempDir
+
+            guard let ruleStore = WKContentRuleListStore(url: tempDir) else {
+                throw MinimalXResourceError.unreadableResource(path: tempDir.path, reason: "Unable to create WKContentRuleListStore")
+            }
+
+            var openedBox: [URL] = []
+            let frame = NSRect(x: 0, y: 0, width: 1200, height: 900)
+            let created = try await MinimalXWebEngine.make(
+                frame: frame,
+                websiteDataStore: .nonPersistent(),
+                ruleListStore: ruleStore,
+                options: options,
+                onExternalOpenURL: { url in
+                    openedBox.append(url)
+                }
+            )
+            let window = NSWindow(
+                contentRect: frame,
+                styleMask: [.titled, .closable, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            window.contentView = created.webView
+            window.orderOut(nil)
+            window.layoutIfNeeded()
+            self.engine = created
+            self.window = window
+            self.engine.onExternalOpenURL = { [weak self] url in
+                self?.externalOpenedURLs.append(url)
+            }
+            // Stall recovery would reload fixtures from the network; record it instead.
+            self.engine.stallReloadHandler = { [weak self] _ in
+                self?.stallReloadCount += 1
+            }
+        }
+
+        func loadFixture(html: String, url: String) async throws {
+            let targetURL = try #require(URL(string: url))
+            engine.webView.loadHTMLString(html, baseURL: targetURL)
+            try await waitUntil(timeoutSeconds: 6.0) { [weak self] in
+                guard let self else { return false }
+                return !self.engine.isLoading && self.engine.lastPageState != nil
+            }
+            // Force a fresh synchronous bridge pass after initial paint.
+            _ = await engine.evaluateMinimalBridge(trigger: "test-ready")
+            try? await Task.sleep(nanoseconds: 80_000_000)
+        }
+
+        func waitUntil(timeoutSeconds: TimeInterval, condition: @escaping @MainActor () async -> Bool) async throws {
+            let deadline = Date().addingTimeInterval(timeoutSeconds)
+            while Date() < deadline {
+                if await condition() {
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 25_000_000)
+            }
+            let finalValue = await condition()
+            #expect(finalValue, "Timed out waiting for WebKit condition")
+        }
+
+        func evalDict(_ script: String) async throws -> [String: Any] {
+            let raw = try await engine.webView.evaluateJavaScript(script, in: nil, contentWorld: .defaultClient)
+            return try #require(raw as? [String: Any])
+        }
+
+        func cleanup() {
+            engine.tearDown()
+            window.orderOut(nil)
+            try? FileManager.default.removeItem(at: ruleStoreDirectory)
+        }
+    }
+
+    private static let strictCSPMeta = #"""
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'none'; script-src 'none'; img-src 'none'">
+    """#
+
+    private static func loggedInHomeHTML(
+        includeQuoteDialog: Bool = false,
+        includeChallengeIframe: Bool = false,
+        includePasswordInput: Bool = false,
+        includeTweets: Bool = true
+    ) -> String {
+        let quoteDialog = includeQuoteDialog ? #"""
+        <div role="dialog" id="quote-dialog">
+          <div data-testid="tweetTextarea_0" contenteditable="true">Quote composer</div>
+        </div>
+        """# : ""
+
+        let challengeFrame = includeChallengeIframe ? #"""
+        <iframe src="https://client-api.arkoselabs.com/fc/gc/" id="arkose-frame"></iframe>
+        """# : ""
+
+        let passwordField = includePasswordInput ? #"""
+        <input type="password" autocomplete="current-password" id="pw-field" />
+        """# : ""
+
+        let tweets = includeTweets ? #"""
+        <div aria-label="Timeline: Your Home Timeline">
+          <div data-testid="cellInnerDiv" id="cell-1">
+            <article data-testid="tweet" id="tweet-1">
+              <p>Recommended tweet one</p>
+              <div data-testid="placementTracking" id="video-wrapper">
+                <div class="video-player">Video player</div>
+              </div>
+            </article>
+          </div>
+          <div data-testid="cellInnerDiv" id="cell-2">
+            <article data-testid="tweet" id="tweet-2">
+              <p>Recommended tweet two</p>
+            </article>
+          </div>
+        </div>
+        """# : ""
+
+        return """
+        <!doctype html>
+        <html>
+        <head>
+          <meta charset="utf-8">
+          \(strictCSPMeta)
+          <title>Home / X</title>
+        </head>
+        <body>
+          <div id="react-root">
+            <header role="banner" id="left-nav">
+              <nav>
+                <a href="/home">Home</a>
+                <a href="/i/grok" id="grok-link">Grok</a>
+                <a href="/i/premium_sign_up" id="premium-link">Premium</a>
+                <button data-testid="SideNav_AccountSwitcher_Button">Account</button>
+              </nav>
+            </header>
+            <main role="main" id="main-area">
+              <div id="main-inner">
+                <div data-testid="primaryColumn" id="primary-col">
+                  <div role="tablist" id="home-tabs">
+                    <div role="tab" aria-selected="true" id="tab-foryou">For You</div>
+                    <div role="tab" aria-selected="false" id="tab-following">Following</div>
+                    <div role="tab" aria-selected="false" id="tab-list">Pinned List</div>
+                  </div>
+                  <div id="inline-composer-wrapper">
+                    <div class="composer-box">
+                      <div data-testid="tweetTextarea_0" id="inline-textarea" contenteditable="true">What is happening?!</div>
+                    </div>
+                  </div>
+                  \(tweets)
+                </div>
+                <div data-testid="sidebarColumn" id="right-sidebar">
+                  <div>What's happening</div>
+                </div>
+              </div>
+            </main>
+            <div data-testid="DMDrawer" id="dm-drawer">Messages</div>
+            <div data-testid="GrokDrawer" id="grok-drawer">Grok</div>
+            \(quoteDialog)
+            \(challengeFrame)
+            \(passwordField)
+          </div>
+        </body>
+        </html>
+        """
+    }
+
+    @Test("Hides chrome, centers column, preserves tweets/media/tabs/dialogs under strict CSP, and toggles cleanly without reload")
+    func strictCSPMinimalHomeAndReloadFreeToggle() async throws {
+        let harness = try await FixtureHarness()
+        defer { harness.cleanup() }
+
+        #expect(harness.engine.contentRuleListInstalled)
+
+        try await harness.loadFixture(
+            html: Self.loggedInHomeHTML(includeQuoteDialog: true),
+            url: "https://x.com/home"
+        )
+
+        let metrics = try await harness.evalDict(#"""
+        (() => {
+          // Prove that the fixture's strict CSP (`style-src 'none'`) actually blocks inline <style> tags.
+          const probe = document.createElement('div');
+          probe.id = 'csp-style-probe';
+          document.body.appendChild(probe);
+          const blockedStyle = document.createElement('style');
+          blockedStyle.textContent = '#csp-style-probe { width: 321px !important; }';
+          document.head.appendChild(blockedStyle);
+          const probeWidth = Math.round(probe.getBoundingClientRect().width);
+          probe.remove();
+          blockedStyle.remove();
+
+          const styleOf = (sel) => {
+            const el = document.querySelector(sel);
+            if (!el) return "missing";
+            return window.getComputedStyle(el).display;
+          };
+          const isRenderedVisible = (sel) => {
+            const el = document.querySelector(sel);
+            if (!el) return false;
+            const style = window.getComputedStyle(el);
+            const r = el.getBoundingClientRect();
+            return style.display !== "none" && style.visibility !== "hidden" && r.width > 0 && r.height > 0;
+          };
+          const rect = document.querySelector('[data-testid="primaryColumn"]').getBoundingClientRect();
+          const viewportWidth = window.innerWidth;
+          return {
+            cspBlockedInlineStyle: probeWidth !== 321,
+            xmin: document.documentElement.dataset.xmin || "",
+            leftNav: styleOf('header[role="banner"]'),
+            sidebar: styleOf('[data-testid="sidebarColumn"]'),
+            dmDrawer: styleOf('[data-testid="DMDrawer"]'),
+            grokDrawer: styleOf('[data-testid="GrokDrawer"]'),
+            grokLink: styleOf('#grok-link'),
+            premiumLink: styleOf('#premium-link'),
+            inlineComposer: styleOf('#inline-composer-wrapper'),
+            quoteDialogVisible: isRenderedVisible('#quote-dialog'),
+            tabListVisible: isRenderedVisible('#home-tabs'),
+            forYouSelected: document.querySelector('#tab-foryou').getAttribute('aria-selected') || "",
+            tweet1Visible: isRenderedVisible('#tweet-1'),
+            videoWrapperVisible: isRenderedVisible('#video-wrapper'),
+            primaryLeft: Math.round(rect.left),
+            primaryRightMargin: Math.round(viewportWidth - rect.right),
+            primaryWidth: Math.round(rect.width),
+            viewportWidth,
+            adoptedSheets: document.adoptedStyleSheets.length
+          };
+        })()
+        """#)
+
+        #expect(metrics["cspBlockedInlineStyle"] as? Bool == true)
+        #expect(metrics["xmin"] as? String == "on")
+        #expect(metrics["leftNav"] as? String == "none")
+        #expect(metrics["sidebar"] as? String == "none")
+        #expect(metrics["dmDrawer"] as? String == "none")
+        #expect(metrics["grokDrawer"] as? String == "none")
+        #expect(metrics["grokLink"] as? String == "none")
+        #expect(metrics["premiumLink"] as? String == "none")
+        // Inline composer is safely isolated and hidden while the coexisting quote dialog stays genuinely visible!
+        #expect(metrics["inlineComposer"] as? String == "none")
+        #expect(metrics["quoteDialogVisible"] as? Bool == true)
+        #expect(metrics["tabListVisible"] as? Bool == true)
+        #expect(metrics["forYouSelected"] as? String == "true")
+        #expect(metrics["tweet1Visible"] as? Bool == true)
+        #expect(metrics["videoWrapperVisible"] as? Bool == true)
+
+        // Constructed stylesheet succeeds under strict `style-src 'none'` CSP and symmetrically centers primaryColumn!
+        let primaryWidth = (metrics["primaryWidth"] as? NSNumber)?.intValue ?? 0
+        let primaryLeft = (metrics["primaryLeft"] as? NSNumber)?.intValue ?? 0
+        let primaryRightMargin = (metrics["primaryRightMargin"] as? NSNumber)?.intValue ?? 0
+        let viewportWidth = (metrics["viewportWidth"] as? NSNumber)?.intValue ?? 0
+        let adoptedSheets = (metrics["adoptedSheets"] as? NSNumber)?.intValue ?? 0
+        #expect(adoptedSheets >= 1)
+        #expect(primaryWidth > 0 && primaryWidth <= 620)
+        #expect(viewportWidth >= 1000)
+        #expect(primaryLeft > 100 && primaryRightMargin > 100)
+        #expect(
+            abs(primaryLeft - primaryRightMargin) <= 4,
+            "Expected symmetric centering, got left=\(primaryLeft) right=\(primaryRightMargin)"
+        )
+
+        // Toggle Minimal OFF -> Full X restores immediately without page reload.
+        harness.engine.setMinimalModeEnabled(false)
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            harness.engine.lastPageState?.minimalActive == false
+        }
+
+        let fullMetrics = try await harness.evalDict(#"""
+        (() => ({
+          xmin: document.documentElement.dataset.xmin || "",
+          leftNav: window.getComputedStyle(document.querySelector('header[role="banner"]')).display,
+          sidebar: window.getComputedStyle(document.querySelector('[data-testid="sidebarColumn"]')).display,
+          inlineComposer: window.getComputedStyle(document.querySelector('#inline-composer-wrapper')).display
+        }))()
+        """#)
+        #expect(fullMetrics["xmin"] as? String == "")
+        #expect(fullMetrics["leftNav"] as? String != "none")
+        #expect(fullMetrics["sidebar"] as? String != "none")
+        // Hide Composer stays on, so opening the left panel must not reveal the composer.
+        #expect(fullMetrics["inlineComposer"] as? String == "none")
+
+        // Toggle Minimal back ON -> hides cleanly again without reload.
+        harness.engine.setMinimalModeEnabled(true)
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            harness.engine.lastPageState?.minimalActive == true
+        }
+        let reEnabled = try await harness.evalDict(#"""
+        (() => ({
+          xmin: document.documentElement.dataset.xmin || "",
+          sidebar: window.getComputedStyle(document.querySelector('[data-testid="sidebarColumn"]')).display
+        }))()
+        """#)
+        #expect(reEnabled["xmin"] as? String == "on")
+        #expect(reEnabled["sidebar"] as? String == "none")
+    }
+
+    @Test("Disables minimal mode on auth routes, challenge iframes, password fields, and signed-out pages")
+    func safetyGatesDisableMinimalMode() async throws {
+        let harness = try await FixtureHarness()
+        defer { harness.cleanup() }
+
+        // 1. Signed-out /home page (no account switcher, has login button).
+        let signedOutHTML = """
+        <!doctype html><html><head>\(Self.strictCSPMeta)</head><body>
+          <main role="main"><div data-testid="primaryColumn"><button data-testid="loginButton">Sign in</button></div></main>
+        </body></html>
+        """
+        try await harness.loadFixture(html: signedOutHTML, url: "https://x.com/home")
+        #expect(harness.engine.lastPageState?.minimalActive == false)
+        #expect(harness.engine.lastPageState?.reason == .notLoggedIn)
+
+        // 2. Arkose challenge iframe present while URL stays /home (minimal off, no login banner).
+        try await harness.loadFixture(
+            html: Self.loggedInHomeHTML(includeChallengeIframe: true),
+            url: "https://x.com/home"
+        )
+        #expect(harness.engine.lastPageState?.minimalActive == false)
+        #expect(harness.engine.lastPageState?.reason == .authOrChallengeDetected)
+        #expect(harness.engine.bannerState == .none)
+
+        // 3. Password field present while URL stays /home.
+        try await harness.loadFixture(
+            html: Self.loggedInHomeHTML(includePasswordInput: true),
+            url: "https://x.com/home"
+        )
+        #expect(harness.engine.lastPageState?.minimalActive == false)
+        #expect(harness.engine.lastPageState?.reason == .authOrChallengeDetected)
+
+        // 4. Login route (/i/flow/login) with identical logged-in markup still stays OFF.
+        try await harness.loadFixture(
+            html: Self.loggedInHomeHTML(),
+            url: "https://x.com/i/flow/login"
+        )
+        #expect(harness.engine.lastPageState?.minimalActive == false)
+        #expect(harness.engine.lastPageState?.reason == .disallowedRoute)
+    }
+
+    @Test("Re-evaluates minimal mode on same-document pushState navigation without DOM mutations")
+    func sameDocumentPushStateDisablesMinimalMode() async throws {
+        let harness = try await FixtureHarness()
+        defer { harness.cleanup() }
+
+        try await harness.loadFixture(html: Self.loggedInHomeHTML(), url: "https://x.com/home")
+        #expect(harness.engine.lastPageState?.minimalActive == true)
+
+        // Mutate ONLY the URL via history.pushState to a photo overlay -> minimal state stays preserved (no column jump).
+        _ = try await harness.engine.webView.evaluateJavaScript(
+            #"window.history.pushState({}, "", "/jack/status/20/photo/1");"#,
+            in: nil,
+            contentWorld: .defaultClient
+        )
+
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            harness.engine.lastPageState?.pathname == "/jack/status/20/photo/1"
+                && harness.engine.lastPageState?.minimalActive == true
+        }
+
+        // Navigate via pushState to a standard non-minimal route (/settings/account) -> disables minimal mode.
+        _ = try await harness.engine.webView.evaluateJavaScript(
+            #"window.history.pushState({}, "", "/settings/account");"#,
+            in: nil,
+            contentWorld: .defaultClient
+        )
+
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            harness.engine.lastPageState?.pathname == "/settings/account"
+                && harness.engine.lastPageState?.minimalActive == false
+        }
+        #expect(harness.engine.lastPageState?.reason == .disallowedRoute)
+
+        // Opening an overlay from a non-minimal route keeps minimal mode OFF.
+        _ = try await harness.engine.webView.evaluateJavaScript(
+            #"window.history.pushState({}, "", "/jack/status/20/photo/1");"#,
+            in: nil,
+            contentWorld: .defaultClient
+        )
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            harness.engine.lastPageState?.pathname == "/jack/status/20/photo/1"
+                && harness.engine.lastPageState?.minimalActive == false
+        }
+
+        // Navigate back via pushState to /home -> minimal mode re-engages automatically.
+        _ = try await harness.engine.webView.evaluateJavaScript(
+            #"window.history.pushState({}, "", "/home");"#,
+            in: nil,
+            contentWorld: .defaultClient
+        )
+
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            harness.engine.lastPageState?.pathname == "/home"
+                && harness.engine.lastPageState?.minimalActive == true
+        }
+    }
+
+    @Test("Offers non-destructive Full X banner when logged-in /home has zero tweets after health-check delay")
+    func layoutDriftBannerWhenNoTweetsRender() async throws {
+        let harness = try await FixtureHarness(
+            options: MinimalXEngineOptions(
+                initialMinimalModeEnabled: true,
+                initialHideInlineComposer: true,
+                healthCheckDelaySeconds: 0.25,
+                isInspectable: false,
+                presentPopupWindows: false,
+                ruleListIdentifier: "local.minimalx.drift.\(UUID().uuidString)"
+            )
+        )
+        defer { harness.cleanup() }
+
+        try await harness.loadFixture(
+            html: Self.loggedInHomeHTML(includeTweets: false),
+            url: "https://x.com/home"
+        )
+
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            if case .layoutDriftOffer = harness.engine.bannerState {
+                return true
+            }
+            return false
+        }
+        // Banner offers Full X without unexpectedly erasing the user's mode preference.
+        #expect(harness.engine.isMinimalModeEnabled == true)
+    }
+
+    @Test("Activates minimal mode provisionally on skeleton /home and confirms active after delayed SPA hydration")
+    func delayedHydrationActivatesAutomatically() async throws {
+        let harness = try await FixtureHarness()
+        defer { harness.cleanup() }
+
+        let skeletonHTML = """
+        <!doctype html><html><head>\(Self.strictCSPMeta)</head><body>
+          <div id="react-root"></div>
+        </body></html>
+        """
+        try await harness.loadFixture(html: skeletonHTML, url: "https://x.com/home")
+        #expect(harness.engine.lastPageState?.minimalActive == true)
+        #expect(harness.engine.lastPageState?.reason == .pending)
+
+        // Simulate X React mounting the logged-in home shell after initial load.
+        _ = try await harness.engine.webView.evaluateJavaScript(#"""
+        (() => {
+          const root = document.getElementById('react-root');
+          root.innerHTML = `
+            <header role="banner"><button data-testid="SideNav_AccountSwitcher_Button">Me</button></header>
+            <main role="main"><div>
+              <div data-testid="primaryColumn">
+                <div role="tablist"><div role="tab" aria-selected="true">For You</div></div>
+                <div data-testid="cellInnerDiv"><article data-testid="tweet">Hydrated post</article></div>
+              </div>
+              <div data-testid="sidebarColumn">Trends</div>
+            </div></main>
+          `;
+        })();
+        """#, in: nil, contentWorld: .defaultClient)
+
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            harness.engine.lastPageState?.minimalActive == true
+                && harness.engine.lastPageState?.reason == .active
+                && harness.engine.lastPageState?.tweetCount == 1
+        }
+        let sidebarDisplay = try await harness.evalDict(#"""
+        ({ sidebar: window.getComputedStyle(document.querySelector('[data-testid="sidebarColumn"]')).display })
+        """#)
+        #expect(sidebarDisplay["sidebar"] as? String == "none")
+    }
+
+    @Test("Toggles inline composer visibility independently and never hides shared tweet containers")
+    func composerToggleAndContainmentSafety() async throws {
+        let harness = try await FixtureHarness()
+        defer { harness.cleanup() }
+
+        // Fixture where textarea shares an immediate parent with a tweet article.
+        let sharedParentHTML = """
+        <!doctype html><html><head>\(Self.strictCSPMeta)</head><body>
+          <header role="banner"><button data-testid="SideNav_AccountSwitcher_Button">Me</button></header>
+          <main role="main"><div>
+            <div data-testid="primaryColumn">
+              <div id="shared-parent">
+                <div data-testid="tweetTextarea_0" id="bare-textarea">Compose</div>
+                <article data-testid="tweet" id="neighbor-tweet">Must remain visible</article>
+              </div>
+            </div>
+            <div data-testid="sidebarColumn">Trends</div>
+          </div></main>
+        </body></html>
+        """
+        try await harness.loadFixture(html: sharedParentHTML, url: "https://x.com/home")
+        #expect(harness.engine.lastPageState?.minimalActive == true)
+
+        let check = try await harness.evalDict(#"""
+        ({
+          sharedParent: window.getComputedStyle(document.querySelector('#shared-parent')).display,
+          neighborTweet: window.getComputedStyle(document.querySelector('#neighbor-tweet')).display,
+          bareTextarea: window.getComputedStyle(document.querySelector('#bare-textarea')).display
+        })
+        """#)
+        #expect(check["sharedParent"] as? String != "none")
+        #expect(check["neighborTweet"] as? String != "none")
+        #expect(check["bareTextarea"] as? String == "none")
+
+        // Turning hideInlineComposer OFF shows the composer while keeping minimal mode active.
+        harness.engine.setHideInlineComposer(false)
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            harness.engine.lastPageState?.composerHidden == false
+        }
+        let afterShow = try await harness.evalDict(#"""
+        ({
+          xmin: document.documentElement.dataset.xmin || "",
+          sidebar: window.getComputedStyle(document.querySelector('[data-testid="sidebarColumn"]')).display,
+          bareTextarea: window.getComputedStyle(document.querySelector('#bare-textarea')).display
+        })
+        """#)
+        #expect(afterShow["xmin"] as? String == "on")
+        #expect(afterShow["sidebar"] as? String == "none")
+        #expect(afterShow["bareTextarea"] as? String != "none")
+    }
+
+    @Test("Clears local storage in the website data store before completing clearLocalSession")
+    func clearLocalSessionRemovesStoredData() async throws {
+        let harness = try await FixtureHarness()
+        defer { harness.cleanup() }
+
+        try await harness.loadFixture(html: Self.loggedInHomeHTML(), url: "https://x.com/home")
+        let cookie = try #require(HTTPCookie(properties: [
+            .domain: "x.com",
+            .path: "/",
+            .name: "minimalx_test_cookie",
+            .value: "present",
+            .secure: "TRUE",
+            .expires: Date().addingTimeInterval(3600),
+        ]))
+        await harness.engine.websiteDataStore.httpCookieStore.setCookie(cookie)
+
+        let before = await harness.engine.websiteDataStore.httpCookieStore.allCookies()
+        #expect(before.contains { $0.name == "minimalx_test_cookie" })
+
+        await harness.engine.clearLocalSession(reloadAfterClear: false)
+
+        let after = await harness.engine.websiteDataStore.httpCookieStore.allCookies()
+        #expect(!after.contains { $0.name == "minimalx_test_cookie" })
+        #expect(harness.engine.lastPageState == nil)
+    }
+
+    @Test("Preserves dialogs even when nested inside a normally hidden container and re-hides container once closed")
+    func nestedDialogInsideHiddenBannerStaysVisible() async throws {
+        let harness = try await FixtureHarness()
+        defer { harness.cleanup() }
+
+        let nestedDialogHTML = """
+        <!doctype html><html><head>\(Self.strictCSPMeta)</head><body>
+          <header role="banner" id="left-nav">
+            <button data-testid="SideNav_AccountSwitcher_Button">Me</button>
+            <div role="dialog" id="nested-dialog">Nested account dialog</div>
+          </header>
+          <main role="main"><div>
+            <div data-testid="primaryColumn">
+              <div role="tablist"><div role="tab" aria-selected="true">For You</div></div>
+              <article data-testid="tweet" id="tweet-1">Post</article>
+            </div>
+            <div data-testid="sidebarColumn" id="right-sidebar">Trends</div>
+          </div></main>
+        </body></html>
+        """
+        try await harness.loadFixture(html: nestedDialogHTML, url: "https://x.com/home")
+        #expect(harness.engine.lastPageState?.minimalActive == true)
+
+        let openCheck = try await harness.evalDict(#"""
+        (() => {
+          const dialog = document.querySelector('#nested-dialog');
+          const rect = dialog.getBoundingClientRect();
+          return {
+            dialogWidth: Math.round(rect.width),
+            dialogHeight: Math.round(rect.height),
+            sidebarDisplay: window.getComputedStyle(document.querySelector('#right-sidebar')).display
+          };
+        })()
+        """#)
+        #expect(((openCheck["dialogWidth"] as? NSNumber)?.intValue ?? 0) > 0)
+        #expect(((openCheck["dialogHeight"] as? NSNumber)?.intValue ?? 0) > 0)
+        #expect(openCheck["sidebarDisplay"] as? String == "none")
+
+        // Close the nested dialog using `hidden` (keeping the node in DOM) -> left-nav must re-hide automatically.
+        _ = try await harness.engine.webView.evaluateJavaScript(
+            #"document.querySelector('#nested-dialog').hidden = true;"#,
+            in: nil,
+            contentWorld: .defaultClient
+        )
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            let value = try? await harness.engine.webView.evaluateJavaScript(
+                #"window.getComputedStyle(document.querySelector('#left-nav')).display"#,
+                in: nil,
+                contentWorld: .defaultClient
+            ) as? String
+            return value == "none"
+        }
+
+        // Re-open the nested dialog (`hidden = false`) -> dialog must become visible again.
+        _ = try await harness.engine.webView.evaluateJavaScript(
+            #"document.querySelector('#nested-dialog').hidden = false;"#,
+            in: nil,
+            contentWorld: .defaultClient
+        )
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            let width = try? await harness.engine.webView.evaluateJavaScript(
+                #"Math.round(document.querySelector('#nested-dialog').getBoundingClientRect().width)"#,
+                in: nil,
+                contentWorld: .defaultClient
+            ) as? NSNumber
+            return (width?.intValue ?? 0) > 0
+        }
+
+        // Close the nested dialog using inline style.display = "none" -> left-nav must re-hide automatically.
+        _ = try await harness.engine.webView.evaluateJavaScript(
+            #"document.querySelector('#nested-dialog').style.display = 'none';"#,
+            in: nil,
+            contentWorld: .defaultClient
+        )
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            let value = try? await harness.engine.webView.evaluateJavaScript(
+                #"window.getComputedStyle(document.querySelector('#left-nav')).display"#,
+                in: nil,
+                contentWorld: .defaultClient
+            ) as? String
+            return value == "none"
+        }
+
+        // Restore style.display -> dialog becomes visible again.
+        _ = try await harness.engine.webView.evaluateJavaScript(
+            #"document.querySelector('#nested-dialog').style.display = '';"#,
+            in: nil,
+            contentWorld: .defaultClient
+        )
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            let width = try? await harness.engine.webView.evaluateJavaScript(
+                #"Math.round(document.querySelector('#nested-dialog').getBoundingClientRect().width)"#,
+                in: nil,
+                contentWorld: .defaultClient
+            ) as? NSNumber
+            return (width?.intValue ?? 0) > 0
+        }
+
+        // Remove the nested dialog -> MutationObserver must automatically re-hide left-nav.
+        _ = try await harness.engine.webView.evaluateJavaScript(
+            #"document.querySelector('#nested-dialog').remove();"#,
+            in: nil,
+            contentWorld: .defaultClient
+        )
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            let value = try? await harness.engine.webView.evaluateJavaScript(
+                #"window.getComputedStyle(document.querySelector('#left-nav')).display"#,
+                in: nil,
+                contentWorld: .defaultClient
+            ) as? String
+            return value == "none"
+        }
+
+        let closedCheck = try await harness.evalDict(#"""
+        ({ leftNavDisplay: window.getComputedStyle(document.querySelector('#left-nav')).display })
+        """#)
+        #expect(closedCheck["leftNavDisplay"] as? String == "none")
+
+        // Also verify a native <dialog open> without an explicit role attribute inside left-nav.
+        _ = try await harness.engine.webView.evaluateJavaScript(#"""
+        (() => {
+          const d = document.createElement('dialog');
+          d.id = 'native-dialog';
+          d.textContent = 'Native modal without role';
+          d.setAttribute('open', '');
+          document.querySelector('#left-nav').appendChild(d);
+        })();
+        """#, in: nil, contentWorld: .defaultClient)
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            let width = try? await harness.engine.webView.evaluateJavaScript(
+                #"Math.round(document.querySelector('#native-dialog').getBoundingClientRect().width)"#,
+                in: nil,
+                contentWorld: .defaultClient
+            ) as? NSNumber
+            return (width?.intValue ?? 0) > 0
+        }
+
+        // Closing the native <dialog> removes `open` -> left-nav must automatically return to display:none.
+        _ = try await harness.engine.webView.evaluateJavaScript(
+            #"document.querySelector('#native-dialog').close();"#,
+            in: nil,
+            contentWorld: .defaultClient
+        )
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            let value = try? await harness.engine.webView.evaluateJavaScript(
+                #"window.getComputedStyle(document.querySelector('#left-nav')).display"#,
+                in: nil,
+                contentWorld: .defaultClient
+            ) as? String
+            return value == "none"
+        }
+    }
+
+    @Test("Preserves Full X and Show Composer toggles across subsequent page reloads")
+    func modeAndComposerPreferencesSurviveReload() async throws {
+        let harness = try await FixtureHarness()
+        defer { harness.cleanup() }
+
+        try await harness.loadFixture(html: Self.loggedInHomeHTML(), url: "https://x.com/home")
+        #expect(harness.engine.lastPageState?.minimalActive == true)
+
+        // User switches to Full X, then reloads / loads a fresh /home document.
+        harness.engine.setMinimalModeEnabled(false)
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            harness.engine.lastPageState?.minimalActive == false
+        }
+
+        try await harness.loadFixture(html: Self.loggedInHomeHTML(), url: "https://x.com/home")
+        let afterFullReload = try await harness.evalDict(#"""
+        ({
+          xmin: document.documentElement.dataset.xmin || "",
+          sidebarDisplay: window.getComputedStyle(document.querySelector('[data-testid="sidebarColumn"]')).display
+        })
+        """#)
+        #expect(harness.engine.lastPageState?.minimalActive == false)
+        #expect(harness.engine.lastPageState?.reason == .userDisabled)
+        #expect(afterFullReload["xmin"] as? String == "")
+        #expect(afterFullReload["sidebarDisplay"] as? String != "none")
+
+        // User re-enables Minimal mode with inline composer visible, then reloads /home.
+        harness.engine.setHideInlineComposer(false)
+        harness.engine.setMinimalModeEnabled(true)
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            harness.engine.lastPageState?.minimalActive == true
+                && harness.engine.lastPageState?.composerHidden == false
+        }
+
+        try await harness.loadFixture(html: Self.loggedInHomeHTML(), url: "https://x.com/home")
+        let afterComposerReload = try await harness.evalDict(#"""
+        ({
+          xmin: document.documentElement.dataset.xmin || "",
+          sidebarDisplay: window.getComputedStyle(document.querySelector('[data-testid="sidebarColumn"]')).display,
+          composerDisplay: window.getComputedStyle(document.querySelector('#inline-composer-wrapper')).display
+        })
+        """#)
+        #expect(afterComposerReload["xmin"] as? String == "on")
+        #expect(afterComposerReload["sidebarDisplay"] as? String == "none")
+        #expect(afterComposerReload["composerDisplay"] as? String != "none")
+    }
+
+    @Test("Preserves window scrolling on X-style html overflow-y:scroll + 100%-height body with a 5000px timeline")
+    func preservesWindowScrollingForVirtualizedTimeline() async throws {
+        let harness = try await FixtureHarness()
+        defer { harness.cleanup() }
+
+        try await harness.loadFixture(html: Self.loggedInHomeHTML(), url: "https://x.com/home")
+
+        // Apply X's react-native-web root layout via constructed CSSStyleSheet (works under strict CSP).
+        let scrollCheck = try await harness.evalDict(#"""
+        (() => {
+          const xSheet = new CSSStyleSheet();
+          xSheet.replaceSync(`
+            html { overflow-y: scroll; height: 100%; }
+            body { height: 100%; margin: 0; }
+            #react-root { display: flex; flex-direction: column; min-height: 100%; height: 100%; }
+            main[role="main"] { display: flex; flex-direction: column; flex-grow: 1; }
+            [aria-label="Timeline: Your Home Timeline"] { min-height: 5000px; }
+          `);
+          document.adoptedStyleSheets = [xSheet, ...document.adoptedStyleSheets];
+          window.scrollTo(0, 3000);
+          return {
+            xmin: document.documentElement.dataset.xmin || "",
+            htmlOverflowY: window.getComputedStyle(document.documentElement).overflowY,
+            bodyOverflowY: window.getComputedStyle(document.body).overflowY,
+            bodyScrollTop: Math.round(document.body.scrollTop),
+            windowScrollY: Math.round(window.scrollY)
+          };
+        })()
+        """#)
+
+        #expect(scrollCheck["xmin"] as? String == "on")
+        #expect(scrollCheck["htmlOverflowY"] as? String == "scroll")
+        #expect(scrollCheck["bodyOverflowY"] as? String == "visible")
+        #expect(((scrollCheck["bodyScrollTop"] as? NSNumber)?.intValue ?? -1) == 0)
+        #expect(((scrollCheck["windowScrollY"] as? NSNumber)?.intValue ?? 0) == 3000)
+
+        // Verify scrollEdge telemetry detects leaving top and returning to top.
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            harness.engine.isAtTop == false
+        }
+        _ = try await harness.engine.webView.evaluateJavaScript(
+            #"window.scrollTo(0, 0);"#,
+            in: nil,
+            contentWorld: .defaultClient
+        )
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            harness.engine.isAtTop == true
+        }
+    }
+
+    @Test("Disables minimal mode on a photo overlay when an existing iframe changes src to a challenge URL")
+    func challengeIframeSrcMutationOnOverlayDisablesMinimalMode() async throws {
+        let harness = try await FixtureHarness()
+        defer { harness.cleanup() }
+
+        try await harness.loadFixture(html: Self.loggedInHomeHTML(), url: "https://x.com/home")
+        #expect(harness.engine.lastPageState?.minimalActive == true)
+
+        // Insert a benign blank iframe and navigate via pushState to a photo overlay (minimal stays on).
+        _ = try await harness.engine.webView.evaluateJavaScript(#"""
+        (() => {
+          const frame = document.createElement('iframe');
+          frame.id = 'dynamic-frame';
+          frame.setAttribute('src', 'about:blank');
+          document.body.appendChild(frame);
+          window.history.pushState({}, '', '/jack/status/20/photo/1');
+        })();
+        """#, in: nil, contentWorld: .defaultClient)
+
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            harness.engine.lastPageState?.pathname == "/jack/status/20/photo/1"
+                && harness.engine.lastPageState?.minimalActive == true
+        }
+
+        // Now mutate ONLY the existing iframe's `src` attribute to an Arkose challenge URL.
+        _ = try await harness.engine.webView.evaluateJavaScript(
+            #"document.querySelector('#dynamic-frame').setAttribute('src', 'https://client-api.arkoselabs.com/fc/gc/');"#,
+            in: nil,
+            contentWorld: .defaultClient
+        )
+
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            harness.engine.lastPageState?.minimalActive == false
+                && harness.engine.lastPageState?.reason == .authOrChallengeDetected
+        }
+    }
+
+    @Test("Centers cleanly at narrow 520px viewport width and keeps full width without overflow")
+    func narrowViewportCenteringAt520px() async throws {
+        let harness = try await FixtureHarness()
+        defer { harness.cleanup() }
+
+        harness.window.setContentSize(NSSize(width: 520, height: 900))
+        harness.window.layoutIfNeeded()
+
+        try await harness.loadFixture(html: Self.loggedInHomeHTML(), url: "https://x.com/home")
+        let rectCheck = try await harness.evalDict(#"""
+        (() => {
+          const col = document.querySelector('[data-testid="primaryColumn"]');
+          const r = col.getBoundingClientRect();
+          const vw = window.innerWidth;
+          return {
+            xmin: document.documentElement.dataset.xmin || "",
+            left: Math.round(r.left),
+            rightMargin: Math.round(vw - r.right),
+            width: Math.round(r.width),
+            viewportWidth: vw,
+            scrollWidth: document.documentElement.scrollWidth
+          };
+        })()
+        """#)
+        let left = (rectCheck["left"] as? NSNumber)?.intValue ?? -1
+        let rightMargin = (rectCheck["rightMargin"] as? NSNumber)?.intValue ?? -1
+        let width = (rectCheck["width"] as? NSNumber)?.intValue ?? 0
+        let viewportWidth = (rectCheck["viewportWidth"] as? NSNumber)?.intValue ?? 0
+        let scrollWidth = (rectCheck["scrollWidth"] as? NSNumber)?.intValue ?? 0
+        #expect(rectCheck["xmin"] as? String == "on")
+        #expect(viewportWidth == 520)
+        #expect(width > 480 && width <= 520)
+        #expect(abs(left - rightMargin) <= 2, "Expected symmetric narrow centering, got left=\(left) right=\(rightMargin)")
+        #expect(scrollWidth <= viewportWidth + 1)
+    }
+
+    @Test("Enables minimal layout on single-post thread routes while keeping reply composer visible")
+    func minimalThreadKeepsReplyComposerVisible() async throws {
+        let harness = try await FixtureHarness()
+        defer { harness.cleanup() }
+
+        try await harness.loadFixture(
+            html: Self.loggedInHomeHTML(),
+            url: "https://x.com/jack/status/20"
+        )
+
+        let check = try await harness.evalDict(#"""
+        (() => {
+          const reply = document.querySelector('#inline-composer-wrapper');
+          const r = reply.getBoundingClientRect();
+          return {
+            xmin: document.documentElement.dataset.xmin || "",
+            sidebar: window.getComputedStyle(document.querySelector('[data-testid="sidebarColumn"]')).display,
+            replyDisplay: window.getComputedStyle(reply).display,
+            replyWidth: Math.round(r.width),
+            replyHeight: Math.round(r.height),
+            hasComposerTag: reply.hasAttribute('data-xmin-role')
+          };
+        })()
+        """#)
+        #expect(check["xmin"] as? String == "on")
+        #expect(check["sidebar"] as? String == "none")
+        #expect(check["replyDisplay"] as? String != "none")
+        #expect(((check["replyWidth"] as? NSNumber)?.intValue ?? 0) > 0)
+        #expect(((check["replyHeight"] as? NSNumber)?.intValue ?? 0) > 0)
+        #expect(check["hasComposerTag"] as? Bool == false)
+    }
+
+    @Test("Throttles 300 rapid style and childList mutations to at most 2 bridge evaluations")
+    func mutationBurstThrottlesEvaluations() async throws {
+        let harness = try await FixtureHarness()
+        defer { harness.cleanup() }
+
+        try await harness.loadFixture(html: Self.loggedInHomeHTML(), url: "https://x.com/home")
+        _ = try await harness.engine.webView.evaluateJavaScript(
+            #"globalThis.__minimalXBridge.resetEvaluationCount();"#,
+            in: nil,
+            contentWorld: .defaultClient
+        )
+
+        // 1. Pure non-dialog style + img.src scroll churn must trigger ZERO bridge evaluations.
+        _ = try await harness.engine.webView.evaluateJavaScript(#"""
+        (() => {
+          const cell = document.querySelector('#cell-1');
+          const img = document.createElement('img');
+          cell.appendChild(img);
+        })();
+        """#, in: nil, contentWorld: .defaultClient)
+        try? await Task.sleep(nanoseconds: 250_000_000)
+
+        _ = try await harness.engine.webView.evaluateJavaScript(
+            #"globalThis.__minimalXBridge.resetEvaluationCount();"#,
+            in: nil,
+            contentWorld: .defaultClient
+        )
+        _ = try await harness.engine.webView.evaluateJavaScript(#"""
+        (() => {
+          const cell = document.querySelector('#cell-1');
+          const img = cell.querySelector('img');
+          for (let i = 0; i < 150; i++) {
+            cell.style.transform = `translateY(${i * 40}px)`;
+            img.setAttribute('src', `https://pbs.twimg.com/media/mock_${i}.jpg`);
+          }
+        })();
+        """#, in: nil, contentWorld: .defaultClient)
+        try? await Task.sleep(nanoseconds: 250_000_000)
+
+        let styleOnlyRaw = try await harness.engine.webView.evaluateJavaScript(
+            #"globalThis.__minimalXBridge.getEvaluationCount();"#,
+            in: nil,
+            contentWorld: .defaultClient
+        )
+        let styleOnlyCount = (styleOnlyRaw as? NSNumber)?.intValue ?? 999
+        #expect(styleOnlyCount == 0, "Expected 0 evaluations for non-dialog style and img src churn, got \(styleOnlyCount)")
+
+        // 2. Heavy virtualizer scroll burst: 150 style transforms + 150 cell insertions -> at most 2 evaluations.
+        _ = try await harness.engine.webView.evaluateJavaScript(#"""
+        (() => {
+          const timeline = document.querySelector('[aria-label="Timeline: Your Home Timeline"]');
+          for (let i = 0; i < 150; i++) {
+            const cell = document.createElement('div');
+            cell.setAttribute('data-testid', 'cellInnerDiv');
+            cell.style.transform = `translateY(${i * 120}px)`;
+            timeline.appendChild(cell);
+            cell.style.opacity = '1';
+          }
+        })();
+        """#, in: nil, contentWorld: .defaultClient)
+
+        // Wait past debounce window (150ms) and verify bounded evaluation count.
+        try? await Task.sleep(nanoseconds: 350_000_000)
+
+        let countRaw = try await harness.engine.webView.evaluateJavaScript(
+            #"globalThis.__minimalXBridge.getEvaluationCount();"#,
+            in: nil,
+            contentWorld: .defaultClient
+        )
+        let evalCount = (countRaw as? NSNumber)?.intValue ?? 999
+        #expect(evalCount >= 1 && evalCount <= 2, "Expected <= 2 evaluations for 300-mutation burst, got \(evalCount)")
+    }
+
+    @Test("Hides entire deeply-nested home composer section including avatar, toolbar, and Post button")
+    func hidesEntireDeeplyNestedHomeComposerSection() async throws {
+        let harness = try await FixtureHarness()
+        defer { harness.cleanup() }
+
+        // Build 16 nested divs around tweetTextarea_0 (matching real React Native Web Draft.js nesting)
+        // inside a single primaryColumn > div root wrapper alongside tablist and timeline section.
+        let openDivs = String(repeating: "<div>", count: 16)
+        let closeDivs = String(repeating: "</div>", count: 16)
+        let deepComposerHTML = """
+        <!doctype html><html><head>\(Self.strictCSPMeta)</head><body>
+          <header role="banner"><button data-testid="SideNav_AccountSwitcher_Button">Me</button></header>
+          <main role="main"><div>
+            <div data-testid="primaryColumn">
+              <div id="primary-sole-root">
+                <div id="sticky-header"><div role="tablist" id="home-tabs"><div role="tab" aria-selected="true">For you</div></div></div>
+                <div id="composer-section">
+                  <div id="composer-row">
+                    <div id="composer-avatar">Avatar</div>
+                    <div id="composer-main">
+                      \(openDivs)<div data-testid="tweetTextarea_0" id="deep-textarea">What's happening?</div>\(closeDivs)
+                      <div id="composer-toolbar" data-testid="toolBar">
+                        <div role="tablist" id="composer-scroll-snap-toolbar">
+                          <button type="button">Media</button>
+                          <button type="button">GIF</button>
+                          <button type="button">Emoji</button>
+                        </div>
+                        <button data-testid="tweetButtonInline" id="post-button">Post</button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+                <section aria-label="Timeline: Your Home Timeline">
+                  <div data-testid="cellInnerDiv"><article data-testid="tweet" id="feed-tweet">Live post</article></div>
+                </section>
+              </div>
+            </div>
+            <div data-testid="sidebarColumn">Trends</div>
+          </div></main>
+        </body></html>
+        """
+
+        try await harness.loadFixture(html: deepComposerHTML, url: "https://x.com/home")
+        let hiddenCheck = try await harness.evalDict(#"""
+        (() => {
+          const isRendered = (sel) => {
+            const el = document.querySelector(sel);
+            if (!el) return false;
+            const r = el.getBoundingClientRect();
+            return window.getComputedStyle(el).display !== 'none' && r.width > 0 && r.height > 0;
+          };
+          return {
+            xmin: document.documentElement.dataset.xmin || "",
+            soleRootVisible: isRendered('#primary-sole-root'),
+            tabsVisible: isRendered('#home-tabs'),
+            tweetVisible: isRendered('#feed-tweet'),
+            composerSectionDisplay: window.getComputedStyle(document.querySelector('#composer-section')).display,
+            avatarVisible: isRendered('#composer-avatar'),
+            textareaVisible: isRendered('#deep-textarea'),
+            toolbarVisible: isRendered('#composer-toolbar'),
+            postButtonVisible: isRendered('#post-button')
+          };
+        })()
+        """#)
+
+        #expect(hiddenCheck["xmin"] as? String == "on")
+        #expect(hiddenCheck["soleRootVisible"] as? Bool == true)
+        #expect(hiddenCheck["tabsVisible"] as? Bool == true)
+        #expect(hiddenCheck["tweetVisible"] as? Bool == true)
+        #expect(hiddenCheck["composerSectionDisplay"] as? String == "none")
+        #expect(hiddenCheck["avatarVisible"] as? Bool == false)
+        #expect(hiddenCheck["textareaVisible"] as? Bool == false)
+        #expect(hiddenCheck["toolbarVisible"] as? Bool == false)
+        #expect(hiddenCheck["postButtonVisible"] as? Bool == false)
+        #expect(harness.engine.lastPageState?.composerIncludesPostButton == true)
+
+        // Turning Hide Composer OFF restores the entire composer section cleanly.
+        harness.engine.setHideInlineComposer(false)
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            harness.engine.lastPageState?.composerHidden == false
+        }
+        let restored = try await harness.evalDict(#"""
+        ({
+          avatarWidth: Math.round(document.querySelector('#composer-avatar').getBoundingClientRect().width),
+          postButtonWidth: Math.round(document.querySelector('#post-button').getBoundingClientRect().width)
+        })
+        """#)
+        #expect(((restored["avatarWidth"] as? NSNumber)?.intValue ?? 0) > 0)
+        #expect(((restored["postButtonWidth"] as? NSNumber)?.intValue ?? 0) > 0)
+    }
+
+    @Test("Keeps left panel hidden when navigating to another user's profile and shows it only when toggled off")
+    func profileBrowseKeepsLeftPanelHiddenUntilToggled() async throws {
+        let harness = try await FixtureHarness()
+        defer { harness.cleanup() }
+
+        try await harness.loadFixture(html: Self.loggedInHomeHTML(), url: "https://x.com/home")
+        #expect(harness.engine.lastPageState?.minimalActive == true)
+
+        // Navigate via SPA pushState to someone else's profile page.
+        _ = try await harness.engine.webView.evaluateJavaScript(
+            #"window.history.pushState({}, "", "/Samann_ai");"#,
+            in: nil,
+            contentWorld: .defaultClient
+        )
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            harness.engine.lastPageState?.pathname == "/samann_ai"
+        }
+
+        let onProfile = try await harness.evalDict(#"""
+        ({
+          xmin: document.documentElement.dataset.xmin || "",
+          leftNavDisplay: window.getComputedStyle(document.querySelector('header[role="banner"]')).display,
+          sidebarDisplay: window.getComputedStyle(document.querySelector('[data-testid="sidebarColumn"]')).display
+        })
+        """#)
+        #expect(onProfile["xmin"] as? String == "on")
+        #expect(onProfile["leftNavDisplay"] as? String == "none")
+        #expect(onProfile["sidebarDisplay"] as? String == "none")
+
+        // User clicks top-right toggle -> left panel appears immediately.
+        harness.engine.setMinimalModeEnabled(false)
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            harness.engine.lastPageState?.minimalActive == false
+        }
+        let toggled = try await harness.evalDict(#"""
+        ({
+          xmin: document.documentElement.dataset.xmin || "",
+          leftNavDisplay: window.getComputedStyle(document.querySelector('header[role="banner"]')).display
+        })
+        """#)
+        #expect(toggled["xmin"] as? String == "")
+        #expect(toggled["leftNavDisplay"] as? String != "none")
+    }
+
+    @Test("Applies data-xmin=on and hides chrome at document-start before first paint, never on disallowed routes or Full X")
+    func preParseDocumentStartHidingAndRouteGuards() async throws {
+        let harness = try await FixtureHarness()
+        defer { harness.cleanup() }
+
+        let probeSource = #"""
+        (() => {
+          const probe = {
+            atStartReadyState: document.readyState,
+            atStartXmin: document.documentElement?.dataset?.xmin || "",
+            atStartSheets: (document.adoptedStyleSheets || []).length,
+            firstBannerDisplay: "",
+            firstSidebarDisplay: "",
+            domReadyBannerDisplay: "",
+            domReadySidebarDisplay: ""
+          };
+          globalThis.__minimalXPrePaintProbe = probe;
+          const obs = new MutationObserver(() => {
+            if (!probe.firstBannerDisplay) {
+              const banner = document.querySelector('header[role="banner"]');
+              if (banner) probe.firstBannerDisplay = window.getComputedStyle(banner).display;
+            }
+            if (!probe.firstSidebarDisplay) {
+              const sidebar = document.querySelector('[data-testid="sidebarColumn"]');
+              if (sidebar) probe.firstSidebarDisplay = window.getComputedStyle(sidebar).display;
+            }
+          });
+          if (document.documentElement) {
+            obs.observe(document.documentElement, { childList: true, subtree: true });
+          }
+          document.addEventListener('DOMContentLoaded', () => {
+            const banner = document.querySelector('header[role="banner"]');
+            const sidebar = document.querySelector('[data-testid="sidebarColumn"]');
+            probe.domReadyBannerDisplay = banner ? window.getComputedStyle(banner).display : "missing";
+            probe.domReadySidebarDisplay = sidebar ? window.getComputedStyle(sidebar).display : "missing";
+            obs.disconnect();
+          }, { once: true });
+        })();
+        """#
+
+        let installProbe = {
+            harness.engine.webView.configuration.userContentController.addUserScript(
+                WKUserScript(
+                    source: probeSource,
+                    injectionTime: .atDocumentStart,
+                    forMainFrameOnly: true,
+                    in: .defaultClient
+                )
+            )
+        }
+        installProbe()
+
+        // 1. Eligible /home route is hidden while document.readyState === "loading" before first paint.
+        try await harness.loadFixture(html: Self.loggedInHomeHTML(), url: "https://x.com/home")
+        let homeProbe = try await harness.evalDict("globalThis.__minimalXPrePaintProbe")
+        #expect(homeProbe["atStartReadyState"] as? String == "loading")
+        #expect(homeProbe["atStartXmin"] as? String == "on")
+        #expect(((homeProbe["atStartSheets"] as? NSNumber)?.intValue ?? 0) >= 1)
+        #expect(homeProbe["firstBannerDisplay"] as? String == "none")
+        #expect(homeProbe["firstSidebarDisplay"] as? String == "none")
+        #expect(homeProbe["domReadyBannerDisplay"] as? String == "none")
+        #expect(homeProbe["domReadySidebarDisplay"] as? String == "none")
+
+        // 2. Disallowed routes (login, root, settings) are NEVER provisionally marked at document-start.
+        for disallowed in ["https://x.com/i/flow/login", "https://x.com/", "https://x.com/settings/account"] {
+            try await harness.loadFixture(html: Self.loggedInHomeHTML(), url: disallowed)
+            let probe = try await harness.evalDict("globalThis.__minimalXPrePaintProbe")
+            #expect(probe["atStartXmin"] as? String == "", "Expected no early data-xmin on \(disallowed)")
+            #expect(probe["domReadyBannerDisplay"] as? String != "none", "Expected visible banner on \(disallowed)")
+        }
+
+        // 3. Full X mode (minimal disabled) NEVER sets data-xmin at document-start on /home.
+        harness.engine.setMinimalModeEnabled(false)
+        // setMinimalModeEnabled reinstalls user scripts, so re-attach the test probe right after them.
+        installProbe()
+        try await harness.loadFixture(html: Self.loggedInHomeHTML(), url: "https://x.com/home")
+        let fullXProbe = try await harness.evalDict("globalThis.__minimalXPrePaintProbe")
+        #expect(fullXProbe["atStartXmin"] as? String == "")
+        #expect(fullXProbe["domReadyBannerDisplay"] as? String != "none")
+    }
+
+    @Test("Provisional hiding expires on unhydrated skeleton and drops immediately on signed-out markers")
+    func provisionalExpiryAndImmediateNegativeDrop() async throws {
+        // 1. Short provisional window expires cleanly to missingPrimaryColumn without DOM mutations.
+        let shortHarness = try await FixtureHarness(
+            options: MinimalXEngineOptions(
+                initialMinimalModeEnabled: true,
+                initialHideInlineComposer: true,
+                healthCheckDelaySeconds: 0,
+                isInspectable: false,
+                presentPopupWindows: false,
+                ruleListIdentifier: "local.minimalx.provshort.\(UUID().uuidString)",
+                provisionalMaxMs: 250
+            )
+        )
+        defer { shortHarness.cleanup() }
+
+        let skeletonHTML = """
+        <!doctype html><html><head>\(Self.strictCSPMeta)</head><body>
+          <div id="react-root"></div>
+        </body></html>
+        """
+        try await shortHarness.loadFixture(html: skeletonHTML, url: "https://x.com/home")
+        try await shortHarness.waitUntil(timeoutSeconds: 2.0) {
+            shortHarness.engine.lastPageState?.minimalActive == false
+                && shortHarness.engine.lastPageState?.reason == .missingPrimaryColumn
+        }
+
+        // 2. Long provisional window drops IMMEDIATELY in the observer microtask (before paint)
+        //    when a signed-out login button, password field, or challenge iframe mounts.
+        let longHarness = try await FixtureHarness(
+            options: MinimalXEngineOptions(
+                initialMinimalModeEnabled: true,
+                initialHideInlineComposer: true,
+                healthCheckDelaySeconds: 0,
+                isInspectable: false,
+                presentPopupWindows: false,
+                ruleListIdentifier: "local.minimalx.provlong.\(UUID().uuidString)",
+                provisionalMaxMs: 5000
+            )
+        )
+        defer { longHarness.cleanup() }
+
+        let negativeMarkers: [(String, String, MinimalXGateReason)] = [
+            (
+                "loginButton",
+                "<main role=\"main\"><div data-testid=\"primaryColumn\"><button data-testid=\"loginButton\">Sign in</button></div></main>",
+                .notLoggedIn
+            ),
+            (
+                "passwordField",
+                "<main role=\"main\"><div data-testid=\"primaryColumn\"><input type=\"password\" autocomplete=\"current-password\" /></div></main>",
+                .authOrChallengeDetected
+            ),
+            (
+                "challengeIframe",
+                "<main role=\"main\"><div data-testid=\"primaryColumn\"><iframe src=\"https://client-api.arkoselabs.com/fc/gc/\"></iframe></div></main>",
+                .authOrChallengeDetected
+            ),
+        ]
+
+        for (label, markerHTML, expectedReason) in negativeMarkers {
+            try await longHarness.loadFixture(html: skeletonHTML, url: "https://x.com/home")
+            #expect(longHarness.engine.lastPageState?.minimalActive == true)
+            #expect(longHarness.engine.lastPageState?.reason == .pending)
+
+            let microtaskCheck = try await longHarness.engine.webView.callAsyncJavaScript(
+                #"""
+                const root = document.getElementById('react-root');
+                root.innerHTML = markup;
+                // Microtask only — must drop provisional data-xmin BEFORE first paint.
+                await Promise.resolve();
+                await Promise.resolve();
+                return { xmin: document.documentElement.dataset.xmin || "" };
+                """#,
+                arguments: ["markup": markerHTML],
+                in: nil,
+                contentWorld: .defaultClient
+            ) as? [String: Any]
+            let dict = try #require(microtaskCheck)
+            #expect(dict["xmin"] as? String == "", "Expected immediate microtask drop for \(label)")
+
+            try await longHarness.waitUntil(timeoutSeconds: 1.5) {
+                longHarness.engine.lastPageState?.minimalActive == false
+                    && longHarness.engine.lastPageState?.reason == expectedReason
+            }
+        }
+    }
+
+    @Test("Tags dynamically mounted home composer in the MutationObserver microtask before first paint on initial load and SPA return")
+    func prePaintMicrotaskComposerTagging() async throws {
+        let harness = try await FixtureHarness()
+        defer { harness.cleanup() }
+
+        try await harness.loadFixture(html: Self.loggedInHomeHTML(), url: "https://x.com/home")
+
+        // Remove the initial composer so we can measure dynamic mount tagging.
+        _ = try await harness.engine.webView.evaluateJavaScript(
+            #"document.querySelector('#inline-composer-wrapper')?.remove();"#,
+            in: nil,
+            contentWorld: .defaultClient
+        )
+        try? await Task.sleep(nanoseconds: 250_000_000)
+
+        let deepComposerMarkup = #"""
+        <div id="dynamic-composer-section">
+          <div id="dyn-avatar">Avatar</div>
+          <div><div><div><div><div><div><div><div><div><div><div><div>
+            <div data-testid="tweetTextarea_0">What is happening?</div>
+          </div></div></div></div></div></div></div></div></div></div></div></div>
+          <div data-testid="toolBar">
+            <div role="tablist"><button type="button">GIF</button></div>
+            <button data-testid="tweetButtonInline">Post</button>
+          </div>
+        </div>
+        """#
+
+        // 1. Dynamic mount on /home: check inside microtask BEFORE any rAF / paint!
+        let initialResult = try await harness.engine.webView.callAsyncJavaScript(
+            #"""
+            globalThis.__minimalXBridge.resetEvaluationCount();
+            const col = document.querySelector('[data-testid="primaryColumn"]');
+            const holder = document.createElement('div');
+            holder.innerHTML = markup;
+            const section = holder.firstElementChild;
+            col.insertBefore(section, col.children[1] || null);
+            // Yield microtasks only (MutationObserver fires before WebKit paints the frame).
+            await Promise.resolve();
+            await Promise.resolve();
+            return {
+              role: section.getAttribute('data-xmin-role') || "",
+              display: window.getComputedStyle(section).display,
+              evals: globalThis.__minimalXBridge.getEvaluationCount()
+            };
+            """#,
+            arguments: ["markup": deepComposerMarkup],
+            in: nil,
+            contentWorld: .defaultClient
+        ) as? [String: Any]
+
+        let initialDict = try #require(initialResult)
+        #expect(initialDict["role"] as? String == "inline-composer")
+        #expect(initialDict["display"] as? String == "none")
+        #expect(((initialDict["evals"] as? NSNumber)?.intValue ?? 99) <= 1)
+
+        // 2. SPA navigation away to profile and back to /home -> fresh composer still tagged in microtask before paint!
+        _ = try await harness.engine.webView.evaluateJavaScript(#"""
+        (() => {
+          document.querySelector('#dynamic-composer-section')?.remove();
+          window.history.pushState({}, "", "/Samann_ai");
+        })();
+        """#, in: nil, contentWorld: .defaultClient)
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            harness.engine.lastPageState?.pathname == "/samann_ai"
+        }
+
+        _ = try await harness.engine.webView.evaluateJavaScript(
+            #"window.history.pushState({}, "", "/home");"#,
+            in: nil,
+            contentWorld: .defaultClient
+        )
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            harness.engine.lastPageState?.pathname == "/home"
+        }
+
+        let spaResult = try await harness.engine.webView.callAsyncJavaScript(
+            #"""
+            globalThis.__minimalXBridge.resetEvaluationCount();
+            const col = document.querySelector('[data-testid="primaryColumn"]');
+            const holder = document.createElement('div');
+            holder.innerHTML = markup;
+            const section = holder.firstElementChild;
+            col.insertBefore(section, col.children[1] || null);
+            await Promise.resolve();
+            await Promise.resolve();
+            return {
+              role: section.getAttribute('data-xmin-role') || "",
+              display: window.getComputedStyle(section).display,
+              evals: globalThis.__minimalXBridge.getEvaluationCount()
+            };
+            """#,
+            arguments: ["markup": deepComposerMarkup],
+            in: nil,
+            contentWorld: .defaultClient
+        ) as? [String: Any]
+
+        let spaDict = try #require(spaResult)
+        #expect(spaDict["role"] as? String == "inline-composer")
+        #expect(spaDict["display"] as? String == "none")
+        #expect(((spaDict["evals"] as? NSNumber)?.intValue ?? 99) <= 1)
+
+        // 3. SPA return from /settings/account (where data-xmin is OFF) to /home with composer mounted
+        //    during the same route transition must re-enable data-xmin and hide composer in the microtask!
+        _ = try await harness.engine.webView.evaluateJavaScript(#"""
+        (() => {
+          document.querySelector('#dynamic-composer-section')?.remove();
+          window.history.pushState({}, "", "/settings/account");
+        })();
+        """#, in: nil, contentWorld: .defaultClient)
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            harness.engine.lastPageState?.pathname == "/settings/account"
+                && harness.engine.lastPageState?.minimalActive == false
+        }
+
+        let fromSettingsResult = try await harness.engine.webView.callAsyncJavaScript(
+            #"""
+            globalThis.__minimalXBridge.resetEvaluationCount();
+            window.history.pushState({}, "", "/home");
+            const col = document.querySelector('[data-testid="primaryColumn"]');
+            const holder = document.createElement('div');
+            holder.innerHTML = markup;
+            const section = holder.firstElementChild;
+            col.insertBefore(section, col.children[1] || null);
+            await Promise.resolve();
+            await Promise.resolve();
+            return {
+              xmin: document.documentElement.dataset.xmin || "",
+              role: section.getAttribute('data-xmin-role') || "",
+              display: window.getComputedStyle(section).display
+            };
+            """#,
+            arguments: ["markup": deepComposerMarkup],
+            in: nil,
+            contentWorld: .defaultClient
+        ) as? [String: Any]
+
+        let fromSettingsDict = try #require(fromSettingsResult)
+        #expect(fromSettingsDict["xmin"] as? String == "on")
+        #expect(fromSettingsDict["role"] as? String == "inline-composer")
+        #expect(fromSettingsDict["display"] as? String == "none")
+
+        // 4. Moving the composer into a replacement container while leaving the old wrapper connected
+        //    must invalidate the cached empty wrapper and hide the replacement container before paint!
+        let replacedResult = try await harness.engine.webView.callAsyncJavaScript(
+            #"""
+            const oldSection = document.querySelector('#dynamic-composer-section');
+            const col = document.querySelector('[data-testid="primaryColumn"]');
+            const replacement = document.createElement('div');
+            replacement.id = 'replacement-composer-section';
+            while (oldSection.firstChild) {
+              replacement.appendChild(oldSection.firstChild);
+            }
+            col.insertBefore(replacement, oldSection.nextSibling);
+            await Promise.resolve();
+            await Promise.resolve();
+            const postBtn = replacement.querySelector('[data-testid="tweetButtonInline"]');
+            return {
+              oldConnected: oldSection.isConnected,
+              oldRole: oldSection.getAttribute('data-xmin-role') || "",
+              replacementRole: replacement.getAttribute('data-xmin-role') || "",
+              replacementDisplay: window.getComputedStyle(replacement).display,
+              postBtnWidth: Math.round(postBtn.getBoundingClientRect().width)
+            };
+            """#,
+            arguments: [:],
+            in: nil,
+            contentWorld: .defaultClient
+        ) as? [String: Any]
+
+        let replacedDict = try #require(replacedResult)
+        #expect(replacedDict["oldConnected"] as? Bool == true)
+        #expect(replacedDict["oldRole"] as? String == "")
+        #expect(replacedDict["replacementRole"] as? String == "inline-composer")
+        #expect(replacedDict["replacementDisplay"] as? String == "none")
+        #expect(((replacedDict["postBtnWidth"] as? NSNumber)?.intValue ?? -1) == 0)
+    }
+
+    @Test("Preserves 0 churn evaluations and <= 2 burst evaluations on /home when hideComposer is on and no composer exists")
+    func mutationBurstThrottlesWithNoComposerInDOM() async throws {
+        let harness = try await FixtureHarness()
+        defer { harness.cleanup() }
+
+        try await harness.loadFixture(html: Self.loggedInHomeHTML(), url: "https://x.com/home")
+        _ = try await harness.engine.webView.evaluateJavaScript(#"""
+        (() => {
+          document.querySelector('#inline-composer-wrapper')?.remove();
+          const cell = document.querySelector('#cell-1');
+          const img = document.createElement('img');
+          cell.appendChild(img);
+        })();
+        """#, in: nil, contentWorld: .defaultClient)
+        try? await Task.sleep(nanoseconds: 250_000_000)
+
+        _ = try await harness.engine.webView.evaluateJavaScript(
+            #"globalThis.__minimalXBridge.resetEvaluationCount();"#,
+            in: nil,
+            contentWorld: .defaultClient
+        )
+        _ = try await harness.engine.webView.evaluateJavaScript(#"""
+        (() => {
+          const cell = document.querySelector('#cell-1');
+          const img = cell.querySelector('img');
+          for (let i = 0; i < 150; i++) {
+            cell.style.transform = `translateY(${i * 40}px)`;
+            img.setAttribute('src', `https://pbs.twimg.com/media/no_comp_${i}.jpg`);
+          }
+        })();
+        """#, in: nil, contentWorld: .defaultClient)
+        try? await Task.sleep(nanoseconds: 250_000_000)
+
+        let churnRaw = try await harness.engine.webView.evaluateJavaScript(
+            #"globalThis.__minimalXBridge.getEvaluationCount();"#,
+            in: nil,
+            contentWorld: .defaultClient
+        )
+        let churnCount = (churnRaw as? NSNumber)?.intValue ?? 999
+        #expect(churnCount == 0, "Expected 0 churn evaluations without composer, got \(churnCount)")
+
+        _ = try await harness.engine.webView.evaluateJavaScript(#"""
+        (() => {
+          const timeline = document.querySelector('[aria-label="Timeline: Your Home Timeline"]');
+          for (let i = 0; i < 150; i++) {
+            const cell = document.createElement('div');
+            cell.setAttribute('data-testid', 'cellInnerDiv');
+            cell.style.transform = `translateY(${i * 120}px)`;
+            timeline.appendChild(cell);
+          }
+        })();
+        """#, in: nil, contentWorld: .defaultClient)
+        try? await Task.sleep(nanoseconds: 350_000_000)
+
+        let burstRaw = try await harness.engine.webView.evaluateJavaScript(
+            #"globalThis.__minimalXBridge.getEvaluationCount();"#,
+            in: nil,
+            contentWorld: .defaultClient
+        )
+        let burstCount = (burstRaw as? NSNumber)?.intValue ?? 999
+        #expect(burstCount >= 1 && burstCount <= 2, "Expected <= 2 burst evaluations without composer, got \(burstCount)")
+    }
+
+    @Test("RevealGate coordinates cold load, reload re-arming, stale docId filtering, auth reveal, and commit cap in WebKit")
+    func revealGateEndToEndInWebKit() async throws {
+        let harness = try await FixtureHarness(
+            options: MinimalXEngineOptions(
+                initialMinimalModeEnabled: true,
+                initialHideInlineComposer: true,
+                healthCheckDelaySeconds: 0,
+                isInspectable: false,
+                presentPopupWindows: false,
+                ruleListIdentifier: "local.minimalx.reveal.\(UUID().uuidString)",
+                provisionalMaxMs: 3000,
+                revealCapAfterCommit: 0.6,
+                revealAbsoluteCap: 3.0,
+                revealComposerGrace: 0.25,
+                startCovered: true
+            )
+        )
+        defer { harness.cleanup() }
+
+        let skeletonHTML = """
+        <!doctype html><html><head>\(Self.strictCSPMeta)</head><body>
+          <div id="react-root"></div>
+        </body></html>
+        """
+
+        // 1. Cold start stays covered even after didFinish on unhydrated /home skeleton.
+        #expect(harness.engine.isContentCovered == true)
+        harness.engine.beginCoveredNavigation()
+        let homeURL = try #require(URL(string: "https://x.com/home"))
+        harness.engine.webView.loadHTMLString(skeletonHTML, baseURL: homeURL)
+
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            !harness.engine.isLoading && harness.engine.lastPageState?.reason == .pending
+        }
+        #expect(harness.engine.isContentCovered == true)
+
+        // Hydrate logged-in /home with composer and tweets -> reveals immediately as homeReady with composerHidden.
+        _ = try await harness.engine.webView.evaluateJavaScript(#"""
+        (() => {
+          document.getElementById('react-root').innerHTML = `
+            <header role="banner"><button data-testid="SideNav_AccountSwitcher_Button">Me</button></header>
+            <main role="main"><div>
+              <div data-testid="primaryColumn">
+                <div role="tablist"><div role="tab" aria-selected="true">For you</div></div>
+                <div id="inline-composer-wrapper">
+                  <div data-testid="tweetTextarea_0">What is happening?</div>
+                  <button data-testid="tweetButtonInline">Post</button>
+                </div>
+                <div data-testid="cellInnerDiv"><article data-testid="tweet">Post 1</article></div>
+              </div>
+              <div data-testid="sidebarColumn">Trends</div>
+            </div></main>
+          `;
+        })();
+        """#, in: nil, contentWorld: .defaultClient)
+
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            !harness.engine.isContentCovered
+        }
+        #expect(harness.engine.revealGate.lastRevealReason == "homeReady")
+        #expect(harness.engine.lastPageState?.composerHidden == true)
+
+        let firstDocID = try #require(harness.engine.lastPageState?.documentID)
+        #expect(!firstDocID.isEmpty)
+
+        // 2. Reload re-arms until didCommit, covers at didCommit, and reveals on new document ready.
+        harness.engine.beginCoveredNavigation()
+        #expect(harness.engine.isContentCovered == false)
+        #expect(harness.engine.revealGate.isArmedForNextCommit == true)
+
+        harness.engine.webView.loadHTMLString(skeletonHTML, baseURL: homeURL)
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            harness.engine.isContentCovered
+                && harness.engine.lastPageState?.documentID != firstDocID
+        }
+        #expect(harness.engine.revealGate.staleDocumentID == firstDocID)
+
+        _ = try await harness.engine.webView.evaluateJavaScript(#"""
+        (() => {
+          document.getElementById('react-root').innerHTML = `
+            <header role="banner"><button data-testid="SideNav_AccountSwitcher_Button">Me</button></header>
+            <main role="main"><div>
+              <div data-testid="primaryColumn">
+                <div role="tablist"><div role="tab" aria-selected="true">For you</div></div>
+                <div id="inline-composer-wrapper">
+                  <div data-testid="tweetTextarea_0">What is happening?</div>
+                  <button data-testid="tweetButtonInline">Post</button>
+                </div>
+                <div data-testid="cellInnerDiv"><article data-testid="tweet">Reloaded post</article></div>
+              </div>
+              <div data-testid="sidebarColumn">Trends</div>
+            </div></main>
+          `;
+        })();
+        """#, in: nil, contentWorld: .defaultClient)
+
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            !harness.engine.isContentCovered
+        }
+        #expect(harness.engine.revealGate.lastRevealReason == "homeReady")
+        #expect(harness.engine.lastPageState?.documentID != firstDocID)
+
+        // 3. Auth route (/i/flow/login) reveals immediately without waiting for commit cap.
+        harness.engine.beginCoveredNavigation()
+        let loginURL = try #require(URL(string: "https://x.com/i/flow/login"))
+        harness.engine.webView.loadHTMLString(Self.loggedInHomeHTML(), baseURL: loginURL)
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            !harness.engine.isContentCovered && harness.engine.lastPageState?.pathname == "/i/flow/login"
+        }
+        #expect(harness.engine.revealGate.lastRevealReason == "nonMinimalRoute" || harness.engine.revealGate.lastRevealReason == "definite-disallowedRoute")
+
+        // 4. Commit cap reveals cleanly when /home hydrates primaryColumn without composer or tweets.
+        let stalledHomeHTML = """
+        <!doctype html><html><head>\(Self.strictCSPMeta)</head><body>
+          <header role="banner"><button data-testid="SideNav_AccountSwitcher_Button">Me</button></header>
+          <main role="main"><div>
+            <div data-testid="primaryColumn">
+              <div role="tablist"><div role="tab" aria-selected="true">For you</div></div>
+            </div>
+            <div data-testid="sidebarColumn">Trends</div>
+          </div></main>
+        </body></html>
+        """
+        harness.engine.beginCoveredNavigation()
+        harness.engine.webView.loadHTMLString(stalledHomeHTML, baseURL: homeURL)
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            !harness.engine.isContentCovered && harness.engine.revealGate.lastRevealReason == "commitCap"
+        }
+        #expect(harness.engine.isContentCovered == false)
+
+        // 5. Switching to Full X during an armed reload disarms the gate so didCommit never covers Full X.
+        var coveredDuringFullXLoad = false
+        let previousHandler = harness.engine.onRevealChange
+        harness.engine.onRevealChange = { covered, reason in
+            if covered {
+                coveredDuringFullXLoad = true
+            }
+            previousHandler?(covered, reason)
+        }
+        harness.engine.beginCoveredNavigation()
+        #expect(harness.engine.revealGate.isArmedForNextCommit == true)
+        harness.engine.setMinimalModeEnabled(false)
+        #expect(harness.engine.revealGate.isArmedForNextCommit == false)
+
+        harness.engine.webView.loadHTMLString(Self.loggedInHomeHTML(), baseURL: homeURL)
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            !harness.engine.isLoading && harness.engine.lastPageState?.reason == .userDisabled
+        }
+        #expect(coveredDuringFullXLoad == false)
+        #expect(harness.engine.isContentCovered == false)
+    }
+
+    @Test("Restores minimal mode and Hide Composer automatically after logout/sign-in flows without premature restore on signed-out /home")
+    func restoresMinimalModeAutomaticallyAfterLogoutAndSignIn() async throws {
+        let harness = try await FixtureHarness()
+        defer { harness.cleanup() }
+
+        var restoredStates: [(Bool, Bool)] = []
+        harness.engine.onPostLoginStateRestored = { minimal, hideComposer in
+            restoredStates.append((minimal, hideComposer))
+        }
+
+        // 1. Start logged in on /home, then open left panel (Full X) AND Show Composer before logging out.
+        try await harness.loadFixture(html: Self.loggedInHomeHTML(), url: "https://x.com/home")
+        harness.engine.setMinimalModeEnabled(false)
+        harness.engine.setHideInlineComposer(false)
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            harness.engine.lastPageState?.minimalActive == false
+                && harness.engine.lastPageState?.reason == .userDisabled
+        }
+
+        // 2. Walk through /logout -> /i/jf/onboarding/web (no login hint banner shown).
+        let signedOutHTML = """
+        <!doctype html><html><head>\(Self.strictCSPMeta)</head><body>
+          <main role="main"><div data-testid="primaryColumn"><button data-testid="loginButton">Sign in</button></div></main>
+        </body></html>
+        """
+        try await harness.loadFixture(html: signedOutHTML, url: "https://x.com/logout")
+        #expect(harness.engine.bannerState == .none)
+
+        try await harness.loadFixture(html: signedOutHTML, url: "https://x.com/i/jf/onboarding/web")
+        #expect(harness.engine.bannerState == .none)
+        #expect(harness.engine.lastPageState?.minimalActive == false)
+
+        // 3. Landing on /home while STILL signed out must NOT prematurely restore Minimal mode or Hide Composer!
+        try await harness.loadFixture(html: signedOutHTML, url: "https://x.com/home")
+        #expect(harness.engine.isMinimalModeEnabled == false)
+        #expect(harness.engine.hideInlineComposer == false)
+        #expect(restoredStates.isEmpty)
+        #expect(harness.engine.lastPageState?.hasSignedOutMarker == true)
+        #expect(harness.engine.lastPageState?.minimalActive == false)
+        let signedOutXmin = try await harness.evalDict("({ xmin: document.documentElement.dataset.xmin || '' })")
+        #expect(signedOutXmin["xmin"] as? String == "")
+
+        // 4. Sign-in completes on /home -> the logged-in document is preloaded in its final minimal state at
+        //    document-start (no chrome or composer paint first), then BOTH flags are committed.
+        harness.engine.webView.configuration.userContentController.addUserScript(
+            WKUserScript(source: Self.postLoginPrePaintProbe, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .defaultClient)
+        )
+        try await harness.loadFixture(html: Self.loggedInHomeHTML(), url: "https://x.com/home")
+        let preloadProbe = try await harness.evalDict("globalThis.__minimalXPostLoginProbe")
+        #expect(preloadProbe["atStartReadyState"] as? String == "loading")
+        #expect(preloadProbe["atStartXmin"] as? String == "on")
+        #expect(preloadProbe["firstBannerDisplay"] as? String == "none")
+        #expect(preloadProbe["firstComposerDisplay"] as? String == "none")
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            harness.engine.isMinimalModeEnabled
+                && harness.engine.hideInlineComposer
+                && harness.engine.lastPageState?.minimalActive == true
+                && harness.engine.lastPageState?.composerHidden == true
+        }
+        #expect(restoredStates.count == 1)
+        #expect(restoredStates.first?.0 == true && restoredStates.first?.1 == true)
+        #expect(harness.engine.bannerState == .none)
+
+        let postLoginDOM = try await harness.evalDict(#"""
+        ({
+          xmin: document.documentElement.dataset.xmin || "",
+          leftNav: window.getComputedStyle(document.querySelector('header[role="banner"]')).display,
+          composer: window.getComputedStyle(document.querySelector('#inline-composer-wrapper')).display
+        })
+        """#)
+        #expect(postLoginDOM["xmin"] as? String == "on")
+        #expect(postLoginDOM["leftNav"] as? String == "none")
+        #expect(postLoginDOM["composer"] as? String == "none")
+
+        // 5. In Full X, a signed-out /home page (without any separate auth URL) also arms post-login restore.
+        harness.engine.setMinimalModeEnabled(false)
+        harness.engine.setHideInlineComposer(false)
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            harness.engine.lastPageState?.reason == .userDisabled
+        }
+        // Still logged in -> manual Full X stays off!
+        #expect(harness.engine.isMinimalModeEnabled == false)
+        #expect(restoredStates.count == 1)
+
+        // Now /home renders signed-out markup while in Full X: the post-login preload arms (bridge reports
+        // `notLoggedIn`, nothing hidden) but the user's Full X flag is not committed until sign-in completes.
+        try await harness.loadFixture(html: signedOutHTML, url: "https://x.com/home")
+        #expect(harness.engine.isMinimalModeEnabled == false)
+        #expect(harness.engine.lastPageState?.reason == .notLoggedIn)
+        #expect(harness.engine.lastPageState?.minimalActive == false)
+        #expect(harness.engine.lastPageState?.hasSignedOutMarker == true)
+
+        // Completing sign-in directly on /home restores BOTH Minimal mode and Hide Composer!
+        try await harness.loadFixture(html: Self.loggedInHomeHTML(), url: "https://x.com/home")
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            harness.engine.isMinimalModeEnabled
+                && harness.engine.hideInlineComposer
+                && harness.engine.lastPageState?.minimalActive == true
+                && harness.engine.lastPageState?.composerHidden == true
+        }
+        #expect(restoredStates.count == 2)
+
+        // 6. SPA sign-in: login form completes via pushState to /home in the same document. The preloaded bridge
+        //    hides chrome and composer in the MutationObserver microtask, before the logged-in DOM can paint.
+        harness.engine.setMinimalModeEnabled(false)
+        harness.engine.setHideInlineComposer(false)
+        try await harness.loadFixture(html: signedOutHTML, url: "https://x.com/i/flow/login")
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            harness.engine.lastPageState?.reason == .disallowedRoute
+                || harness.engine.lastPageState?.reason == .notLoggedIn
+        }
+        #expect(harness.engine.isMinimalModeEnabled == false)
+        let loggedInBody = Self.loggedInHomeHTML()
+        let bodyStart = try #require(loggedInBody.range(of: "<body>"))
+        let bodyEnd = try #require(loggedInBody.range(of: "</body>"))
+        let bodyMarkup = String(loggedInBody[bodyStart.upperBound..<bodyEnd.lowerBound])
+        let spaResult = try await harness.engine.webView.callAsyncJavaScript(
+            #"""
+            history.pushState({}, "", "/home");
+            document.body.innerHTML = markup;
+            await Promise.resolve();
+            const banner = document.querySelector('header[role="banner"]');
+            const composer = document.querySelector('#inline-composer-wrapper');
+            return {
+              xmin: document.documentElement.dataset.xmin || "",
+              banner: banner ? getComputedStyle(banner).display : "missing",
+              composer: composer ? getComputedStyle(composer).display : "missing"
+            };
+            """#,
+            arguments: ["markup": bodyMarkup],
+            in: nil,
+            contentWorld: .defaultClient
+        ) as? [String: Any]
+        #expect(spaResult?["xmin"] as? String == "on")
+        #expect(spaResult?["banner"] as? String == "none")
+        #expect(spaResult?["composer"] as? String == "none")
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            harness.engine.isMinimalModeEnabled && harness.engine.hideInlineComposer
+        }
+        #expect(restoredStates.count == 3)
+    }
+
+    @Test("Hide Composer keeps the /home composer hidden before first paint in Full X while the left panel shows, and showing it scrolls to top")
+    func hideComposerIndependentOfLeftPanelAndScrollsIntoView() async throws {
+        let harness = try await FixtureHarness(
+            options: MinimalXEngineOptions(
+                initialMinimalModeEnabled: false,
+                initialHideInlineComposer: true,
+                healthCheckDelaySeconds: 0,
+                isInspectable: false,
+                presentPopupWindows: false,
+                ruleListIdentifier: "local.minimalx.test.\(UUID().uuidString)"
+            )
+        )
+        defer { harness.cleanup() }
+
+        harness.engine.webView.configuration.userContentController.addUserScript(
+            WKUserScript(source: Self.postLoginPrePaintProbe, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .defaultClient)
+        )
+        try await harness.loadFixture(html: Self.loggedInHomeHTML(), url: "https://x.com/home")
+
+        // 1. Full X (left panel open) + Hide Composer: composer hidden from first parse, left nav visible.
+        let probe = try await harness.evalDict("globalThis.__minimalXPostLoginProbe")
+        #expect(probe["atStartXmin"] as? String == "")
+        #expect(probe["firstBannerDisplay"] as? String != "none")
+        #expect(probe["firstComposerDisplay"] as? String == "none")
+        #expect(harness.engine.lastPageState?.minimalActive == false)
+        #expect(harness.engine.lastPageState?.composerHidden == true)
+        let fullX = try await harness.evalDict(#"""
+        ({
+          xmin: document.documentElement.dataset.xmin || "",
+          leftNav: getComputedStyle(document.querySelector('header[role="banner"]')).display,
+          sidebar: getComputedStyle(document.querySelector('[data-testid="sidebarColumn"]')).display,
+          composer: getComputedStyle(document.querySelector('#inline-composer-wrapper')).display,
+          tabs: getComputedStyle(document.querySelector('#home-tabs')).display
+        })
+        """#)
+        #expect(fullX["xmin"] as? String == "")
+        #expect(fullX["leftNav"] as? String != "none")
+        #expect(fullX["sidebar"] as? String != "none")
+        #expect(fullX["composer"] as? String == "none")
+        #expect(fullX["tabs"] as? String != "none")
+
+        // 2. SPA return to /home in Full X tags a freshly mounted composer before paint.
+        let spa = try await harness.engine.webView.callAsyncJavaScript(
+            #"""
+            const wrapper = document.querySelector('#inline-composer-wrapper');
+            wrapper.remove();
+            history.pushState({}, "", "/explore");
+            await new Promise((r) => setTimeout(r, 30));
+            history.pushState({}, "", "/home");
+            const fresh = document.createElement("div");
+            fresh.id = "inline-composer-wrapper";
+            fresh.innerHTML = '<div class="composer-box"><div data-testid="tweetTextarea_0" contenteditable="true">What is happening?!</div></div>';
+            document.querySelector('#home-tabs').after(fresh);
+            await Promise.resolve();
+            return { composer: getComputedStyle(fresh).display };
+            """#,
+            arguments: [:],
+            in: nil,
+            contentWorld: .defaultClient
+        ) as? [String: Any]
+        #expect(spa?["composer"] as? String == "none")
+
+        // 3. Showing the composer while scrolled down scrolls /home back to top so it is visible.
+        _ = try await harness.evalDict(#"""
+        (() => {
+          const spacer = document.createElement("div");
+          spacer.style.height = "6000px";
+          document.querySelector('#primary-col').appendChild(spacer);
+          window.scrollTo(0, 2400);
+          return { y: window.scrollY };
+        })()
+        """#)
+        try await harness.waitUntil(timeoutSeconds: 2.0) { harness.engine.isAtTop == false }
+        harness.engine.setHideInlineComposer(false)
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            let y = try? await harness.engine.webView.evaluateJavaScript("window.scrollY") as? Double
+            return (y ?? 1) <= 1
+        }
+        let shown = try await harness.evalDict(#"""
+        ({
+          composer: getComputedStyle(document.querySelector('#inline-composer-wrapper')).display,
+          leftNav: getComputedStyle(document.querySelector('header[role="banner"]')).display
+        })
+        """#)
+        #expect(shown["composer"] as? String != "none")
+        #expect(shown["leftNav"] as? String != "none")
+        #expect(harness.engine.lastPageState?.composerHidden == false)
+
+        // 4. Hiding it again in Full X takes effect without reload.
+        harness.engine.setHideInlineComposer(true)
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            harness.engine.lastPageState?.composerHidden == true
+        }
+        let hiddenAgain = try await harness.evalDict("({ composer: getComputedStyle(document.querySelector('#inline-composer-wrapper')).display })")
+        #expect(hiddenAgain["composer"] as? String == "none")
+    }
+
+    @Test("Saved Full X and Show Composer survive ordinary logged-in browsing even when a stray login control is on the page")
+    func savedPanelAndComposerStateNotResetByStrayLoginMarker() async throws {
+        let harness = try await FixtureHarness(
+            options: MinimalXEngineOptions(
+                initialMinimalModeEnabled: false,
+                initialHideInlineComposer: false,
+                healthCheckDelaySeconds: 0,
+                isInspectable: false,
+                presentPopupWindows: false,
+                ruleListIdentifier: "local.minimalx.test.\(UUID().uuidString)"
+            )
+        )
+        defer { harness.cleanup() }
+        var restoredStates: [(Bool, Bool)] = []
+        harness.engine.onPostLoginStateRestored = { restoredStates.append(($0, $1)) }
+
+        // Logged-in page (account switcher present) that also renders a login-styled control, e.g. an embedded prompt.
+        let strayMarkerHome = Self.loggedInHomeHTML().replacingOccurrences(
+            of: "<div data-testid=\"sidebarColumn\" id=\"right-sidebar\">",
+            with: "<div data-testid=\"sidebarColumn\" id=\"right-sidebar\"><a data-testid=\"login\" href=\"/i/chat\">Log in to chat</a>"
+        )
+        try await harness.loadFixture(html: strayMarkerHome, url: "https://x.com/home")
+        #expect(harness.engine.lastPageState?.hasSignedOutMarker == false)
+        #expect(harness.engine.lastPageState?.hasLoggedInMarker == true)
+
+        try await harness.loadFixture(html: Self.loggedInHomeHTML(), url: "https://x.com/home")
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        #expect(harness.engine.isMinimalModeEnabled == false)
+        #expect(harness.engine.hideInlineComposer == false)
+        #expect(restoredStates.isEmpty)
+        let dom = try await harness.evalDict(#"""
+        ({
+          leftNav: getComputedStyle(document.querySelector('header[role="banner"]')).display,
+          composer: getComputedStyle(document.querySelector('#inline-composer-wrapper')).display
+        })
+        """#)
+        #expect(dom["leftNav"] as? String != "none")
+        #expect(dom["composer"] as? String != "none")
+    }
+
+    @Test("Idle auto-refresh reloads a quiet page but waits for dialogs, editing, drafts, audible media, and auth routes")
+    func idleRefreshBlockers() async throws {
+        let harness = try await FixtureHarness()
+        defer { harness.cleanup() }
+        try await harness.loadFixture(html: Self.loggedInHomeHTML(), url: "https://x.com/home")
+        try await harness.waitUntil(timeoutSeconds: 3.0) { !harness.engine.isContentCovered }
+
+        func blocker(_ setup: String) async throws -> String {
+            _ = try await harness.engine.webView.evaluateJavaScript(setup, in: nil, contentWorld: .defaultClient)
+            let raw = try await harness.engine.webView.evaluateJavaScript(
+                "globalThis.__minimalXBridge.idleRefreshBlocker()", in: nil, contentWorld: .defaultClient
+            )
+            return raw as? String ?? "?"
+        }
+
+        #expect(try await blocker("void 0") == "")
+        #expect(try await blocker("(() => { const i = document.createElement('input'); i.id = 'search-box'; document.getElementById('primary-col').prepend(i); i.focus(); })(); void 0") == "")
+        #expect(try await blocker("document.getElementById('search-box').value = 'half-typed query'; void 0") == "editing")
+        #expect(try await blocker("document.activeElement.blur(); document.getElementById('inline-textarea').innerHTML = '<span data-text=\"true\">half-written post</span>'; void 0") == "draft")
+        #expect(try await blocker("document.getElementById('inline-textarea').innerHTML = '<div>What is happening?!</div><div><span><br data-text=\"true\"></span></div>'; void 0") == "")
+        #expect(try await blocker(#"""
+        (() => {
+          const v = document.createElement("video");
+          Object.defineProperty(v, "paused", { get: () => false });
+          v.muted = true;
+          v.id = "test-video";
+          document.body.appendChild(v);
+        })(); void 0
+        """#) == "")
+        #expect(try await blocker("document.getElementById('test-video').muted = false; void 0") == "media")
+        #expect(try await blocker("document.getElementById('test-video').remove(); void 0") == "")
+        #expect(try await blocker(#"""
+        (() => {
+          const d = document.createElement("div");
+          d.setAttribute("role", "dialog");
+          d.id = "test-dialog";
+          document.body.appendChild(d);
+        })(); void 0
+        """#) == "dialog")
+        _ = try await harness.engine.webView.evaluateJavaScript("document.getElementById('test-dialog').remove(); void 0", in: nil, contentWorld: .defaultClient)
+
+        // Engine-level: a blocked page is not reloaded; a quiet page is.
+        _ = try await harness.engine.webView.evaluateJavaScript("document.getElementById('search-box').focus(); void 0", in: nil, contentWorld: .defaultClient)
+        let editingResult = await harness.engine.refreshIfIdleSafe()
+        #expect(editingResult == "editing")
+        _ = try await harness.engine.webView.evaluateJavaScript("document.activeElement.blur(); void 0", in: nil, contentWorld: .defaultClient)
+        #expect(!harness.engine.webView.isLoading)
+        let quietResult = await harness.engine.refreshIfIdleSafe()
+        #expect(quietResult == nil, "Expected refresh, got blocker \(quietResult ?? "nil")")
+        // The reload itself fetches x.com over the network, so assert only that it started.
+        #expect(harness.engine.webView.isLoading, "Idle refresh did not start a reload")
+        harness.engine.webView.stopLoading()
+
+        // Auth routes are never auto-refreshed.
+        let signedOutHTML = """
+        <!doctype html><html><head>\(Self.strictCSPMeta)</head><body>
+          <main role="main"><div data-testid="primaryColumn"><button data-testid="loginButton">Sign in</button></div></main>
+        </body></html>
+        """
+        try await harness.loadFixture(html: signedOutHTML, url: "https://x.com/i/flow/login")
+        #expect(await harness.engine.refreshIfIdleSafe() == "route")
+
+        // Settings pages can hold unsaved choices and are never auto-refreshed.
+        try await harness.loadFixture(html: Self.loggedInHomeHTML(), url: "https://x.com/settings/display")
+        #expect(await harness.engine.refreshIfIdleSafe() == "route")
+    }
+
+    @Test("Notifications switches through X's own router without reloading the document")
+    func notificationsUseInAppRouter() async throws {
+        let harness = try await FixtureHarness()
+        defer { harness.cleanup() }
+        try await harness.loadFixture(html: Self.loggedInHomeHTML(), url: "https://x.com/home")
+
+        // X's real nav link exists (hidden in Minimal mode); emulate its React router handler.
+        _ = try await harness.evalDict(#"""
+        (() => {
+          const link = document.createElement("a");
+          link.href = "/notifications";
+          link.setAttribute("data-testid", "AppTabBar_Notifications_Link");
+          link.addEventListener("click", (e) => {
+            e.preventDefault();
+            history.pushState({}, "", "/notifications");
+            globalThis.__routerHandled = true;
+          });
+          document.querySelector('header[role="banner"] nav').appendChild(link);
+          globalThis.__sameDocument = "yes";
+          return {};
+        })()
+        """#)
+        await harness.engine.openNotifications()
+        let after = try await harness.evalDict(#"""
+        ({ path: location.pathname, routed: globalThis.__routerHandled === true, same: globalThis.__sameDocument || "" })
+        """#)
+        #expect(after["path"] as? String == "/notifications")
+        #expect(after["routed"] as? Bool == true)
+        #expect(after["same"] as? String == "yes")
+        #expect(harness.engine.isLoading == false)
+    }
+
+    @Test("A full load stuck on X's splash reloads once bypassing cache, then shows a Reload banner; signed-out pages are left alone")
+    func stalledSplashLoadRecovers() async throws {
+        let harness = try await FixtureHarness(
+            options: MinimalXEngineOptions(
+                initialMinimalModeEnabled: true,
+                initialHideInlineComposer: true,
+                healthCheckDelaySeconds: 0,
+                isInspectable: false,
+                presentPopupWindows: false,
+                ruleListIdentifier: "local.minimalx.test.\(UUID().uuidString)",
+                stallTimeoutSeconds: 0.4
+            )
+        )
+        defer { harness.cleanup() }
+        let splashHTML = """
+        <!doctype html><html><head>\(Self.strictCSPMeta)<title>X</title></head><body>
+          <div id="react-root"><div id="placeholder"><svg viewBox="0 0 24 24"><path d="M0 0h24v24H0z"/></svg></div></div>
+        </body></html>
+        """
+
+        // 1. First stall on /notifications: one cache-bypassing reload, no banner yet.
+        try await harness.loadFixture(html: splashHTML, url: "https://x.com/notifications")
+        try await harness.waitUntil(timeoutSeconds: 3.0) { harness.stallReloadCount == 1 }
+        #expect(harness.engine.bannerState == .none)
+
+        // 2. Same page stalls again after the retry: show a Reload banner instead of a black screen.
+        try await harness.loadFixture(html: splashHTML, url: "https://x.com/notifications")
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            if case .navigationError = harness.engine.bannerState { return true }
+            return false
+        }
+        #expect(harness.stallReloadCount == 1)
+        #expect(harness.engine.isContentCovered == false)
+
+        // 3. A healthy page clears the banner and never triggers recovery.
+        try await harness.loadFixture(html: Self.loggedInHomeHTML(), url: "https://x.com/home")
+        try? await Task.sleep(nanoseconds: 700_000_000)
+        #expect(harness.engine.bannerState == .none)
+        #expect(harness.stallReloadCount == 1)
+
+        // 4. Signed-out pages are not treated as stalls.
+        let signedOutHTML = """
+        <!doctype html><html><head>\(Self.strictCSPMeta)</head><body>
+          <main role="main"><div data-testid="primaryColumn"><button data-testid="loginButton">Sign in</button></div></main>
+        </body></html>
+        """
+        try await harness.loadFixture(html: signedOutHTML, url: "https://x.com/explore")
+        try? await Task.sleep(nanoseconds: 700_000_000)
+        #expect(harness.stallReloadCount == 1)
+        #expect(harness.engine.bannerState == .none)
+    }
+
+    private static let postLoginPrePaintProbe = #"""
+    (() => {
+      const probe = {
+        atStartReadyState: document.readyState,
+        atStartXmin: document.documentElement?.dataset?.xmin || "",
+        firstBannerDisplay: "",
+        firstComposerDisplay: ""
+      };
+      globalThis.__minimalXPostLoginProbe = probe;
+      const obs = new MutationObserver(() => {
+        if (!probe.firstBannerDisplay) {
+          const banner = document.querySelector('header[role="banner"]');
+          if (banner) probe.firstBannerDisplay = getComputedStyle(banner).display;
+        }
+        if (!probe.firstComposerDisplay) {
+          const composer = document.querySelector('#inline-composer-wrapper');
+          if (composer) probe.firstComposerDisplay = getComputedStyle(composer).display;
+        }
+      });
+      if (document.documentElement) {
+        obs.observe(document.documentElement, { childList: true, subtree: true });
+      }
+      document.addEventListener('DOMContentLoaded', () => obs.disconnect(), { once: true });
+    })();
+    """#
+
+    @Test("Opening a new in-app window builds an isolated child MinimalXWebEngine with rules, bridge, and preserved window.opener")
+    func childWindowInheritsMinimalEngineAndPreservesOpener() async throws {
+        let harness = try await FixtureHarness()
+        defer { harness.cleanup() }
+
+        var createdChildren: [MinimalXWebEngine] = []
+        var childWindows: [NSWindow] = []
+        defer {
+            for child in createdChildren {
+                child.tearDown()
+            }
+            for win in childWindows {
+                win.orderOut(nil)
+            }
+        }
+
+        harness.engine.onCreateChildWindow = { childEngine, _ in
+            createdChildren.append(childEngine)
+            let win = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 500, height: 900),
+                styleMask: [.titled, .closable, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            win.contentView = childEngine.webView
+            win.orderOut(nil)
+            childWindows.append(win)
+        }
+
+        try await harness.loadFixture(html: Self.loggedInHomeHTML(), url: "https://x.com/home")
+        #expect(harness.engine.lastPageState?.minimalActive == true)
+
+        // Open an in-app X child window via window.open (same mechanism as target="_blank" / Open Link in New Window).
+        _ = try await harness.engine.webView.evaluateJavaScript(
+            #"void window.open("about:blank", "_blank");"#,
+            in: nil,
+            contentWorld: .defaultClient
+        )
+
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            createdChildren.count == 1
+        }
+        let child = try #require(createdChildren.first)
+        #expect(child.contentRuleListInstalled == true)
+        #expect(child.isMinimalModeEnabled == true)
+        #expect(child.hideInlineComposer == true)
+        #expect(child.webView.configuration.userContentController !== harness.engine.webView.configuration.userContentController)
+
+        // Verify window.opener is preserved on the child web view.
+        let hasOpener = try await child.webView.evaluateJavaScript(
+            "window.opener !== null",
+            in: nil,
+            contentWorld: .defaultClient
+        ) as? Bool
+        #expect(hasOpener == true)
+
+        // Load a profile fixture into the child engine -> minimal mode hides left nav and sidebar independently.
+        let profileURL = try #require(URL(string: "https://x.com/Samann_ai"))
+        child.webView.loadHTMLString(Self.loggedInHomeHTML(), baseURL: profileURL)
+        try await harness.waitUntil(timeoutSeconds: 4.0) {
+            child.lastPageState?.pathname == "/samann_ai"
+                && child.lastPageState?.minimalActive == true
+        }
+        let childNavDisplay = try await child.webView.evaluateJavaScript(
+            #"window.getComputedStyle(document.querySelector('header[role="banner"]')).display"#,
+            in: nil,
+            contentWorld: .defaultClient
+        ) as? String
+        #expect(childNavDisplay == "none")
+
+        // Toggling and tearing down the child engine must NOT affect the parent engine.
+        child.setMinimalModeEnabled(false)
+        #expect(harness.engine.isMinimalModeEnabled == true)
+        child.tearDown()
+        createdChildren.removeAll()
+
+        let parentAfter = await harness.engine.evaluateMinimalBridge(trigger: "parent-check")
+        #expect(parentAfter?.minimalActive == true)
+    }
+}

@@ -1,0 +1,25 @@
+# Build outputs
+.build/
+.swiftpm/
+dist/
+*.zip
+*.sha256
+
+# Local task ledger (contains local session details)
+/tasks.csv
+/.tasks.lock
+
+# Editor, OS, and agent local files
+.DS_Store
+xcuserdata/
+*.xcuserstate
+.vscode/
+.idea/
+.claude/
+
+# Never commit secrets
+.env
+.env.*
+*.pem
+*.p12
+*.mobileprovision
