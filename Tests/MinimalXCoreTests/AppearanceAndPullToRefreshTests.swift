@@ -259,4 +259,52 @@ struct AppearanceAndPullToRefreshTests {
         #expect(!tracker.isArmed)
         #expect(tracker.distance == 0)
     }
+
+    @Test("Sideways swipes anywhere move the columns: the direction locks per gesture, momentum follows, and pages keep vertical scrolling")
+    func sidewaysScrollRouting() {
+        typealias R = SidewaysScrollRouter
+        // A horizontal swipe: columns for the whole gesture and its momentum, even if it drifts vertical.
+        var router = R()
+        #expect(router.route(.gesture(.began, dx: -12, dy: 2), canScrollColumns: true) == .columns)
+        #expect(router.route(.gesture(.changed, dx: -3, dy: 9), canScrollColumns: true) == .columns)
+        #expect(router.route(.gesture(.ended, dx: 0, dy: 0), canScrollColumns: true) == .columns)
+        #expect(router.route(.momentum(dx: -8, dy: 0), canScrollColumns: true) == .columns)
+        #expect(router.route(.momentum(dx: 0, dy: 0), canScrollColumns: true) == .columns)
+
+        // A vertical swipe stays with the page, even if it later turns sideways.
+        #expect(router.route(.gesture(.began, dx: 1, dy: -10), canScrollColumns: true) == .page)
+        #expect(router.route(.gesture(.changed, dx: -20, dy: 0), canScrollColumns: true) == .page)
+        #expect(router.route(.gesture(.ended, dx: 0, dy: 0), canScrollColumns: true) == .page)
+        #expect(router.route(.momentum(dx: 0, dy: -30), canScrollColumns: true) == .page)
+
+        // Diagonal movement that is not clearly sideways stays with the page.
+        #expect(router.route(.gesture(.began, dx: 10, dy: 8), canScrollColumns: true) == .page)
+        #expect(router.route(.gesture(.ended, dx: 0, dy: 0), canScrollColumns: true) == .page)
+
+        // Touch-down and a still first event reach the page; the first movement decides, and the page
+        // then also gets the gesture's end so it is not left mid-gesture.
+        #expect(router.route(.gesture(.mayBegin, dx: 0, dy: 0), canScrollColumns: true) == .page)
+        #expect(router.route(.gesture(.began, dx: 0, dy: 0), canScrollColumns: true) == .page)
+        #expect(router.route(.gesture(.changed, dx: 15, dy: 1), canScrollColumns: true) == .columns)
+        #expect(router.route(.gesture(.changed, dx: 4, dy: 0), canScrollColumns: true) == .columns)
+        #expect(router.route(.gesture(.ended, dx: 0, dy: 0), canScrollColumns: true) == .columnsAndPage)
+
+        // A touch that never moves ends on the page.
+        #expect(router.route(.gesture(.mayBegin, dx: 0, dy: 0), canScrollColumns: true) == .page)
+        #expect(router.route(.gesture(.ended, dx: 0, dy: 0), canScrollColumns: true) == .page)
+        #expect(router.route(.momentum(dx: 5, dy: 0), canScrollColumns: true) == .page)
+
+        // When every column fits there is nothing to scroll: sideways swipes stay with the page.
+        var fits = R()
+        #expect(fits.route(.gesture(.began, dx: -12, dy: 0), canScrollColumns: false) == .page)
+        #expect(fits.route(.gesture(.changed, dx: -12, dy: 0), canScrollColumns: false) == .page)
+        #expect(fits.route(.gesture(.ended, dx: 0, dy: 0), canScrollColumns: false) == .page)
+
+        // Mouse wheels decide per event: Shift+scroll or a tilt wheel moves the columns.
+        var wheel = R()
+        #expect(wheel.route(.wheel(dx: 0, dy: -3), canScrollColumns: true) == .page)
+        #expect(wheel.route(.wheel(dx: -3, dy: 0), canScrollColumns: true) == .columns)
+        #expect(wheel.route(.wheel(dx: -3, dy: 0), canScrollColumns: false) == .page)
+        #expect(!R.isSideways(dx: 0, dy: 0))
+    }
 }

@@ -11,6 +11,7 @@ final class MinimalXPreferences {
         static let appearance = "appearance"
         static let didSeedV1DarkCookie = "didSeedV1DarkCookie"
         static let windowSession = "windowSession"
+        static let notificationAlertsEnabled = "notificationAlertsEnabled"
     }
 
     private let defaults: UserDefaults
@@ -65,6 +66,18 @@ final class MinimalXPreferences {
     var didSeedV1DarkCookie: Bool {
         get { defaults.bool(forKey: Keys.didSeedV1DarkCookie) }
         set { defaults.set(newValue, forKey: Keys.didSeedV1DarkCookie) }
+    }
+
+    var notificationAlertsEnabled: Bool {
+        get {
+            if defaults.object(forKey: Keys.notificationAlertsEnabled) == nil {
+                return true
+            }
+            return defaults.bool(forKey: Keys.notificationAlertsEnabled)
+        }
+        set {
+            defaults.set(newValue, forKey: Keys.notificationAlertsEnabled)
+        }
     }
 
     var webInspectorEnabled: Bool {

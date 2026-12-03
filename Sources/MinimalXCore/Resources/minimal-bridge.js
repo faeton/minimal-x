@@ -82,6 +82,8 @@
     lastScrollAt: 0,
     lastAtTop: true,
     evaluationCount: 0,
+    photoViewer: false,
+    contextPost: null,
   };
 
   function normalizedPath(pathname) {
@@ -816,6 +818,169 @@
     state.observer = observer;
   }
 
+  // ---- Native photo viewer and post sharing ----
+
+  const PHOTO_PATH_REGEX = /^\/([A-Za-z0-9_]{1,15})\/status\/(\d+)\/photo\/(\d+)$/;
+  const POST_PATH_REGEX = /^\/([A-Za-z0-9_]{1,15})\/status\/(\d+)$/;
+  const MEDIA_IMG_SELECTOR = 'img[src^="https://pbs.twimg.com/media/"]';
+
+  function sameSiteURL(href) {
+    try {
+      const url = new URL(href, window.location.href);
+      return ALLOWED_HOSTS.has(url.hostname) ? url : null;
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  function photoLink(anchor) {
+    const url = anchor && sameSiteURL(anchor.getAttribute("href"));
+    const match = url && url.pathname.match(PHOTO_PATH_REGEX);
+    if (!match) return null;
+    const img = anchor.querySelector(MEDIA_IMG_SELECTOR);
+    if (!img) return null;
+    return { handle: match[1], statusID: match[2], index: Number(match[3]), img, href: url.href };
+  }
+
+  function photoRect(anchor, img) {
+    // X draws the photo as a background on a sibling of an invisible <img>; the link box is what shows.
+    const r = anchor.getBoundingClientRect();
+    const box = r.width > 0 && r.height > 0 ? r : img.getBoundingClientRect();
+    return { x: box.left, y: box.top, w: box.width, h: box.height };
+  }
+
+  function handlePhotoClick(event) {
+    if (!state.photoViewer || event.defaultPrevented || event.button !== 0) return;
+    if (classifyLocation() === "disallowed") return;
+    if (event.metaKey || event.altKey || event.ctrlKey || event.shiftKey) return;
+    const target = event.target;
+    const anchor = target && target.closest ? target.closest('a[href*="/photo/"]') : null;
+    const clicked = photoLink(anchor);
+    if (!clicked) return;
+
+    // Every photo of the same post (a quoted post's photos belong to the quoted post).
+    const scope = anchor.closest("article") || anchor.closest('[data-testid="cellInnerDiv"]') || document;
+    const byIndex = new Map();
+    for (const candidate of scope.querySelectorAll('a[href*="/photo/"]')) {
+      const info = photoLink(candidate);
+      if (!info || info.statusID !== clicked.statusID || byIndex.has(info.index)) continue;
+      const alt = info.img.getAttribute("alt") || "";
+      byIndex.set(info.index, Object.assign({ url: info.img.currentSrc || info.img.src, alt }, photoRect(candidate, info.img)));
+    }
+    const indices = Array.from(byIndex.keys()).sort((a, b) => a - b);
+    if (indices.length === 0) return;
+
+    event.preventDefault();
+    event.stopPropagation();
+    event.stopImmediatePropagation();
+    try {
+      window.webkit?.messageHandlers?.minimalX?.postMessage({
+        kind: "openPhotos",
+        post: `https://x.com/${clicked.handle}/status/${clicked.statusID}`,
+        href: clicked.href,
+        index: Math.max(0, indices.indexOf(clicked.index)),
+        photos: indices.map((i) => byIndex.get(i)),
+      });
+    } catch (_err) {
+      // Ignore during teardown.
+    }
+  }
+
+  // Remembers the post under the last right-click, for the native Share Post / Copy Post Link items.
+  function handleContextMenu(event) {
+    state.contextPost = null;
+    const target = event.target;
+    const onX = classifyLocation() !== "disallowed";
+    const article = onX && target && target.closest ? target.closest("article") : null;
+    if (article) {
+      // A post's own link wraps its timestamp; a quoted post's link sits inside the quote.
+      for (const time of article.querySelectorAll("a[href] time")) {
+        const anchor = time.closest("a[href]");
+        const url = anchor && sameSiteURL(anchor.getAttribute("href"));
+        const match = url && url.pathname.match(POST_PATH_REGEX);
+        if (match) {
+          state.contextPost = `https://x.com/${match[1]}/status/${match[2]}`;
+          break;
+        }
+      }
+    }
+    try {
+      window.webkit?.messageHandlers?.minimalX?.postMessage({
+        kind: "contextPost",
+        post: state.contextPost,
+      });
+    } catch (_err) {
+      // Ignore during teardown.
+    }
+  }
+
+  // Fetching a photo's sharp size ahead of the click: after a short hover (not while the feed just
+  // scrolls under the pointer), and at once when a click starts pressing on it.
+  const PHOTO_HOVER_DWELL_MS = 120;
+  const prefetchedPhotoURLs = new Set();
+  let photoHoverTimer = 0;
+  let photoHoverAnchor = null;
+
+  function hoveredPhotoSource(event) {
+    if (!state.photoViewer || classifyLocation() === "disallowed") return null;
+    const target = event.target;
+    const anchor = target && target.closest ? target.closest('a[href*="/photo/"]') : null;
+    const info = anchor && photoLink(anchor);
+    const src = info && (info.img.currentSrc || info.img.src);
+    return src ? { anchor, src } : null;
+  }
+
+  function prefetchPhoto(src) {
+    if (prefetchedPhotoURLs.has(src)) return;
+    if (prefetchedPhotoURLs.size >= 64) {
+      prefetchedPhotoURLs.clear();
+    }
+    prefetchedPhotoURLs.add(src);
+    try {
+      window.webkit?.messageHandlers?.minimalX?.postMessage({
+        kind: "prefetchPhoto",
+        url: src,
+      });
+    } catch (_err) {
+      // Ignore during teardown.
+    }
+  }
+
+  function cancelPhotoHover() {
+    if (photoHoverTimer) clearTimeout(photoHoverTimer);
+    photoHoverTimer = 0;
+    photoHoverAnchor = null;
+  }
+
+  function handlePhotoHover(event) {
+    const hovered = hoveredPhotoSource(event);
+    if (!hovered) {
+      cancelPhotoHover();
+      return;
+    }
+    if (hovered.anchor === photoHoverAnchor || prefetchedPhotoURLs.has(hovered.src)) return;
+    cancelPhotoHover();
+    photoHoverAnchor = hovered.anchor;
+    photoHoverTimer = setTimeout(() => {
+      photoHoverTimer = 0;
+      photoHoverAnchor = null;
+      prefetchPhoto(hovered.src);
+    }, PHOTO_HOVER_DWELL_MS);
+  }
+
+  function handlePhotoPress(event) {
+    if (event.button !== 0) return;
+    const pressed = hoveredPhotoSource(event);
+    if (!pressed) return;
+    cancelPhotoHover();
+    prefetchPhoto(pressed.src);
+  }
+
+  window.addEventListener("pointerover", handlePhotoHover, { capture: true, passive: true });
+  window.addEventListener("pointerdown", handlePhotoPress, { capture: true, passive: true });
+  window.addEventListener("click", handlePhotoClick, true);
+  window.addEventListener("contextmenu", handleContextMenu, true);
+
   window.addEventListener("scroll", handlePassiveScroll, { passive: true });
   window.addEventListener("popstate", () => {
     state.lastRejectedAnchor = null;
@@ -837,6 +1002,9 @@
       }
       if (typeof config?.provisionalMaxMs === "number" && config.provisionalMaxMs >= 0) {
         state.provisionalMaxMs = config.provisionalMaxMs;
+      }
+      if (typeof config?.photoViewer === "boolean") {
+        state.photoViewer = config.photoViewer;
       }
       state.lastRejectedAnchor = null;
       startObserver();
@@ -867,6 +1035,34 @@
     },
     // Navigates through X's own router by clicking its existing nav link (present even while the
     // left panel is hidden). Returns false when no logged-in X link exists, so native code can full-load.
+    // Moves an already loaded, signed-in X page to another X page through X's own router (the
+    // history API plus the popstate event its router listens to), without reloading the app. Resolves
+    // true once the main column shows the new page, false when this cannot be done or it did not render.
+    async navigateToPage(href) {
+      if (classifyLocation() === "disallowed" || classifyLocation() === "auth") return false;
+      if (hasSignedOutMarker() || !hasLoggedInMarker()) return false;
+      const target = sameSiteURL(href);
+      if (!target || target.origin !== window.location.origin) return false;
+      const wanted = target.pathname + target.search + target.hash;
+      if (wanted === window.location.pathname + window.location.search + window.location.hash) return true;
+      const primary = document.querySelector('[data-testid="primaryColumn"]');
+      if (!primary) return false;
+      const before = new Set(primary.querySelectorAll("section"));
+      try {
+        history.pushState({}, "", wanted);
+        window.dispatchEvent(new PopStateEvent("popstate", { state: history.state }));
+      } catch (_err) {
+        return false;
+      }
+      for (let waited = 0; waited < 3000; waited += 100) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        const column = document.querySelector('[data-testid="primaryColumn"]');
+        if (column && Array.from(column.querySelectorAll("section")).some((section) => !before.has(section))) {
+          return window.location.pathname === target.pathname;
+        }
+      }
+      return false;
+    },
     navigateInApp(path) {
       if (classifyLocation() === "auth" || hasSignedOutMarker() || !hasLoggedInMarker()) return false;
       const target = normalizedPath(path);
@@ -903,6 +1099,7 @@
     if (typeof cfg.provisionalMaxMs === "number" && cfg.provisionalMaxMs >= 0) {
       state.provisionalMaxMs = cfg.provisionalMaxMs;
     }
+    if (typeof cfg.photoViewer === "boolean") state.photoViewer = cfg.photoViewer;
   }
 
   // Apply provisional hiding & layout sheet immediately at document-start before first paint.

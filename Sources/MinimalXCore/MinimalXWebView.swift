@@ -2,10 +2,19 @@ import AppKit
 import WebKit
 
 /// Thin `WKWebView` subclass that observes trackpad `scrollWheel(with:)` events for native
-/// pull-to-refresh without swallowing events or interfering with WebKit's threaded scrolling.
+/// pull-to-refresh, and hands clearly sideways scrolling to the window's row of columns (the
+/// enclosing `NSScrollView`) so a sideways swipe anywhere moves between columns. Everything else goes
+/// to WebKit untouched, keeping its threaded scrolling intact.
 @MainActor
 public final class MinimalXWebView: WKWebView {
     public var onScrollWheelSample: ((ScrollWheelSample) -> Void)?
+    public var onWillOpenContextMenu: ((NSMenu, NSEvent) -> Void)?
+    private var sidewaysRouter = SidewaysScrollRouter()
+
+    public override func willOpenMenu(_ menu: NSMenu, with event: NSEvent) {
+        super.willOpenMenu(menu, with: event)
+        onWillOpenContextMenu?(menu, event)
+    }
 
     public override func scrollWheel(with event: NSEvent) {
         if let onScrollWheelSample {
@@ -18,7 +27,42 @@ public final class MinimalXWebView: WKWebView {
             )
             onScrollWheelSample(sample)
         }
-        super.scrollWheel(with: event)
+
+        let columns = enclosingScrollView
+        let canScrollColumns = columns.map(Self.canScrollSideways) ?? false
+        switch sidewaysRouter.route(Self.routerEvent(for: event), canScrollColumns: canScrollColumns) {
+        case .page:
+            super.scrollWheel(with: event)
+        case .columns:
+            columns?.scrollWheel(with: event)
+        case .columnsAndPage:
+            columns?.scrollWheel(with: event)
+            super.scrollWheel(with: event)
+        }
+    }
+
+    private static func canScrollSideways(_ scrollView: NSScrollView) -> Bool {
+        guard let document = scrollView.documentView else { return false }
+        return document.frame.width > scrollView.contentView.bounds.width + 0.5
+    }
+
+    private static func routerEvent(for event: NSEvent) -> SidewaysScrollRouter.Event {
+        let dx = event.scrollingDeltaX
+        let dy = event.scrollingDeltaY
+        let phase = event.phase
+        if phase.isEmpty {
+            return event.momentumPhase.isEmpty ? .wheel(dx: dx, dy: dy) : .momentum(dx: dx, dy: dy)
+        }
+        if phase.contains(.ended) || phase.contains(.cancelled) {
+            return .gesture(.ended, dx: dx, dy: dy)
+        }
+        if phase.contains(.began) {
+            return .gesture(.began, dx: dx, dy: dy)
+        }
+        if phase.contains(.mayBegin) {
+            return .gesture(.mayBegin, dx: dx, dy: dy)
+        }
+        return .gesture(.changed, dx: dx, dy: dy)
     }
 
     private static func mapPhase(_ phase: NSEvent.Phase) -> ScrollGesturePhase {

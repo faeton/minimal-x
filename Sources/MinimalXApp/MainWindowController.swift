@@ -1,6 +1,7 @@
 import AppKit
 import MinimalXCore
 import OSLog
+import QuickLookUI
 import WebKit
 
 /// A Minimal X window: one or more 500pt X columns side by side under a transparent title bar.
@@ -29,8 +30,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     private var appearanceObservation: NSKeyValueObservation?
     private var mouseDownMonitor: Any?
     private var onWindowClosed: ((MainWindowController) -> Void)?
+    private var handoffActivity: NSUserActivity?
+    private var lastHandoffURL: URL?
 
     var onMenuStateNeedsUpdate: (() -> Void)?
+    var onUnreadStateDidChange: (() -> Void)?
+    var onSessionCleared: (() -> Void)?
     var onOpenChildEngine: ((MinimalXWebEngine, WKWindowFeatures, MainWindowController) -> Void)?
     var onOpenURLInNewWindow: ((URL, MainWindowController) -> Void)?
 
@@ -46,6 +51,18 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
 
     var isWebInspectorEnabled: Bool {
         activeColumn?.isWebInspectorEnabled ?? preferences.webInspectorEnabled
+    }
+
+    var isNotificationAlertsEnabled: Bool {
+        preferences.notificationAlertsEnabled
+    }
+
+    var columnUnreadTitles: [String?] {
+        columns.map(\.unreadTitleSource)
+    }
+
+    var isShowingNotificationsTab: Bool {
+        activeColumn?.activeTab == .notifications && (window?.isVisible ?? false)
     }
 
     var currentAppearance: MinimalXAppearance { preferences.appearance }
@@ -207,21 +224,32 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     }
 
     /// Adds a copy of `source`'s page beside it.
+    /// The copy shows a picture of the source page at once and swaps in its own live page (the
+    /// preloaded one when ready) as soon as that shows the same page. WebKit cannot clone a running page.
     private func insertCopy(of source: ColumnController, left: Bool) {
-        insertColumn(beside: source, left: left, page: XPageSection.pageForCopy(of: source.pageForCopy))
+        let page = XPageSection.pageForCopy(of: source.pageForCopy)
+        guard canAddColumn, source.currentURL?.path == page.path else {
+            insertColumn(beside: source, left: left, page: page)
+            return
+        }
+        source.snapshotOfPage { [weak self, weak source] image in
+            guard let self, let source, self.columns.contains(where: { $0 === source }) else { return }
+            self.insertColumn(beside: source, left: left, page: page, placeholder: image)
+        }
     }
 
     /// Adds a column showing `page` beside `source`. While columns fit on screen the window widens by
     /// one column; beyond that the window keeps its width and the new column scrolls into view.
     /// Blocked (beep) when the window already holds the maximum number of columns.
-    private func insertColumn(beside source: ColumnController, left: Bool, page: URL) {
+    private func insertColumn(beside source: ColumnController, left: Bool, page: URL, placeholder: NSImage? = nil) {
         guard canAddColumn, let window, let sourceIndex = columns.firstIndex(where: { $0 === source }) else {
             NSSound.beep()
             Self.logger.notice("Column add blocked; columns=\(self.columns.count)")
             return
         }
         let index = MinimalXColumnLayout.insertionIndex(copying: sourceIndex, left: left)
-        let column = ColumnController(preferences: preferences, launchForcedFullX: launchForcedFullX, host: self, startPage: .plain(page))
+        let column = makeColumn(showing: page)
+        if let placeholder { column.showPlaceholderWhileLoading(placeholder) }
         let visibleBefore = visibleColumnCount
         let offsetBefore = scrollOffset
         let firstShownBefore = MinimalXColumnLayout.leadingColumnIndex(offset: offsetBefore, count: columns.count)
@@ -272,6 +300,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         refreshColumnChrome()
         columns[lastActiveIndex].makeWebViewFirstResponder()
         Self.logger.notice("Column closed at index \(index); columns=\(self.columns.count)")
+        updateHandoffActivity()
+        onUnreadStateDidChange?()
         onMenuStateNeedsUpdate?()
     }
 
@@ -397,13 +427,19 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             lastActiveIndex = index
         }
         column.makeWebViewFirstResponder()
+        updateHandoffActivity()
         onMenuStateNeedsUpdate?()
     }
 
     func columnStateDidChange(_ column: ColumnController) {
         if column === activeColumn {
+            updateHandoffActivity()
             onMenuStateNeedsUpdate?()
         }
+    }
+
+    func columnUnreadStateDidChange(_ column: ColumnController) {
+        onUnreadStateDidChange?()
     }
 
     func columnThemeDidChange(_ column: ColumnController) {
@@ -414,14 +450,82 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         onOpenChildEngine?(engine, features, self)
     }
 
-    /// Cmd-click, Open Link in New Window, and `target=_blank` X links open as a new column to the
-    /// right of the column they came from (blocked at the column limit).
+    /// Links opened from a page (Cmd-click, Open Link in New Window, `target=_blank`, and links to
+    /// other sites) open as a new column to the right of the column they came from. With the window
+    /// full, the last column (or the one before it, when the link came from the last) makes way.
     func column(_ column: ColumnController, openURLInNewWindow url: URL) {
-        insertColumn(beside: column, left: false, page: url)
+        if canAddColumn {
+            insertColumn(beside: column, left: false, page: url)
+        } else {
+            replaceColumn(toOpen: url, beside: column)
+        }
     }
+
+    /// A new column for `page`. An X page that a loaded page can show takes over the hidden,
+    /// preloaded Home page (`WarmColumnPage`), so it appears without X starting up again.
+    private func makeColumn(showing page: URL) -> ColumnController {
+        let isDark = preferences.appearance.resolveIsDark(systemIsDark: MinimalXAppearance.systemPrefersDark())
+        if !launchForcedFullX, XPageSection.opensInLoadedPage(page),
+           let preloaded = WarmColumnPage.shared.take(isDark: isDark) {
+            let column = ColumnController(
+                preferences: preferences,
+                launchForcedFullX: launchForcedFullX,
+                host: self,
+                existingEngine: preloaded,
+                startPage: .plain(page)
+            )
+            column.showPreloadedPage(at: page)
+            WarmColumnPage.shared.prepareSoon(from: column)
+            return column
+        }
+        return ColumnController(preferences: preferences, launchForcedFullX: launchForcedFullX, host: self, startPage: .plain(page))
+    }
+
+    /// Closes one column and opens `page` right of `source` in a single step, so the window keeps
+    /// its size and the columns on screen do not jump.
+    private func replaceColumn(toOpen page: URL, beside source: ColumnController) {
+        guard let sourceIndex = columns.firstIndex(where: { $0 === source }),
+              let replacedIndex = MinimalXColumnLayout.columnToReplace(openingFrom: sourceIndex, count: columns.count) else {
+            NSSound.beep()
+            return
+        }
+        let replaced = columns[replacedIndex]
+        replaced.tearDown()
+        columnsStack.removeArrangedSubview(replaced.view)
+        replaced.view.removeFromSuperview()
+        columns.remove(at: replacedIndex)
+
+        let index = (columns.firstIndex(where: { $0 === source }) ?? sourceIndex) + 1
+        let column = makeColumn(showing: page)
+        columns.insert(column, at: index)
+        columnsStack.insertArrangedSubview(column.view, at: index)
+        column.view.heightAnchor.constraint(equalTo: columnsStack.heightAnchor).isActive = true
+        window?.contentView?.layoutSubtreeIfNeeded()
+        scrollColumns(
+            to: MinimalXColumnLayout.revealOffset(index: index, currentOffset: scrollOffset, count: columns.count, visible: visibleColumnCount),
+            animated: true
+        )
+        lastActiveIndex = index
+        column.makeWebViewFirstResponder()
+        refreshColumnChrome()
+        syncAppearance()
+        Self.logger.notice("Column at index \(replacedIndex) replaced by a new column at \(index); columns=\(self.columns.count)")
+        updateHandoffActivity()
+        onUnreadStateDidChange?()
+        onMenuStateNeedsUpdate?()
+    }
+
 
     func columnRequestsAppearance(_ appearance: MinimalXAppearance) {
         setAppearance(appearance)
+    }
+
+    func columnRequestsToggleNotificationAlerts() {
+        toggleNotificationAlerts(nil)
+    }
+
+    func columnDidClearLocalSession(_ column: ColumnController) {
+        onSessionCleared?()
     }
 
     // MARK: - NSWindowDelegate
@@ -466,7 +570,16 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         refreshColumnChrome()
     }
 
+    func windowDidBecomeKey(_ notification: Notification) {
+        updateHandoffActivity()
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        clearHandoffActivity()
+    }
+
     func windowWillClose(_ notification: Notification) {
+        clearHandoffActivity()
         if isSecondaryWindow {
             removeMouseDownMonitor()
             snapWorkItem?.cancel()
@@ -498,8 +611,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     @objc func reloadPage(_ sender: Any?) { activeColumn?.reloadPage() }
     @objc func toggleMinimalMode(_ sender: Any?) { activeColumn?.toggleMinimalMode(sender) }
     @objc func toggleHideInlineComposer(_ sender: Any?) { activeColumn?.toggleHideInlineComposer(sender) }
+    @objc func toggleNotificationAlerts(_ sender: Any?) {
+        preferences.notificationAlertsEnabled.toggle()
+        onMenuStateNeedsUpdate?()
+    }
     @objc func toggleWebInspector(_ sender: Any?) { activeColumn?.toggleWebInspector(sender) }
     @objc func openCurrentPageInSafari(_ sender: Any?) { activeColumn?.openCurrentPageInSafari(sender) }
+    @objc func pasteLink(_ sender: Any?) { activeColumn?.pasteLink(sender) }
     @objc func zoomIn(_ sender: Any?) { activeColumn?.zoomIn() }
     @objc func zoomOut(_ sender: Any?) { activeColumn?.zoomOut() }
     @objc func resetZoom(_ sender: Any?) { activeColumn?.resetZoom() }
@@ -523,7 +641,33 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         if menuItem.action == #selector(newColumn(_:)) {
             return canAddColumn
         }
+        if menuItem.action == #selector(pasteLink(_:)) {
+            menuItem.title = activeColumn?.pasteLinkTitle ?? "Paste Link in New Panel"
+            return activeColumn != nil
+        }
         return true
+    }
+
+    // MARK: - Quick Look Panel Responder
+
+    override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool {
+        true
+    }
+
+    override func beginPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        MainActor.assumeIsolated {
+            if let panel {
+                PhotoViewer.shared.beginControl(of: panel)
+            }
+        }
+    }
+
+    override func endPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        MainActor.assumeIsolated {
+            if let panel {
+                PhotoViewer.shared.endControl(of: panel)
+            }
+        }
     }
 
     func setAppearance(_ next: MinimalXAppearance) {
@@ -550,8 +694,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         columnsStack.distribution = .fill
         columnsStack.translatesAutoresizingMaskIntoConstraints = false
 
-        // Columns live in a sideways-only scroll view. Swipes over a page go to X (and Back/Forward);
-        // swipes over the toolbar row, or the scroller, move between columns.
+        // Columns live in a sideways-only scroll view. A sideways swipe anywhere moves between columns:
+        // the toolbar row and scroller pass it up directly, and pages hand it over (`MinimalXWebView`).
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         scrollView.drawsBackground = false
         // Columns draw their own toolbars under the transparent title bar; do not inset below it.
@@ -600,6 +744,31 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
                 }
             }
         }
+    }
+
+    private func updateHandoffActivity() {
+        guard window?.isKeyWindow == true,
+              let url = XHandoffPolicy.handoffURL(for: activeColumn?.currentURL) else {
+            clearHandoffActivity()
+            return
+        }
+        if url == lastHandoffURL, handoffActivity != nil {
+            return
+        }
+        clearHandoffActivity()
+        let activity = NSUserActivity(activityType: NSUserActivityTypeBrowsingWeb)
+        activity.webpageURL = url
+        activity.title = activeColumn?.engine?.webView.title ?? "Minimal X"
+        activity.isEligibleForHandoff = true
+        activity.becomeCurrent()
+        handoffActivity = activity
+        lastHandoffURL = url
+    }
+
+    private func clearHandoffActivity() {
+        handoffActivity?.invalidate()
+        handoffActivity = nil
+        lastHandoffURL = nil
     }
 
     private func syncAppearance() {

@@ -15,10 +15,13 @@ protocol ColumnHost: AnyObject {
     func columnPageRequestedClose(_ column: ColumnController)
     func columnDidBecomeActive(_ column: ColumnController)
     func columnStateDidChange(_ column: ColumnController)
+    func columnUnreadStateDidChange(_ column: ColumnController)
     func columnThemeDidChange(_ column: ColumnController)
     func column(_ column: ColumnController, openChildEngine engine: MinimalXWebEngine, features: WKWindowFeatures)
     func column(_ column: ColumnController, openURLInNewWindow url: URL)
     func columnRequestsAppearance(_ appearance: MinimalXAppearance)
+    func columnRequestsToggleNotificationAlerts()
+    func columnDidClearLocalSession(_ column: ColumnController)
 }
 
 /// How a column's first page loads.
@@ -70,6 +73,9 @@ final class ColumnController: NSObject {
     private var isTornDown = false
     private var lastLoggedNavigationSignature = ""
     private var lastLoggedBadge: String?
+    private var contextMenuShareURL: URL?
+    private var contextMenuClickPoint: NSPoint?
+    private weak var contextMenuWebView: NSView?
 
     // Tabs: switching shows an already-live page, so it never reloads and each tab keeps its scroll
     // position and history. Home is this column's own page. Notifications and Search are the app's
@@ -80,6 +86,10 @@ final class ColumnController: NSObject {
     private var startingTabs: Set<XPageSection> = []
     private(set) var activeTab: XPageSection
     private let sharedPages = SharedTabPages.shared
+    /// A copy's picture of its source page, shown until this column's own page is ready.
+    private var placeholderView: NSImageView?
+    /// The preloaded page this column took over is still moving to its page through X's router.
+    private var isMovingPreloadedPage = false
 
     /// The engine of the tab on screen.
     var engine: MinimalXWebEngine? { tabEngines[activeTab] }
@@ -448,12 +458,167 @@ final class ColumnController: NSObject {
     }
 
     @objc func openCurrentPageInSafari(_ sender: Any?) {
-        NSWorkspace.shared.open(engine?.currentURL ?? XURLPolicy.homeURL)
+        LinkRouter.openOutside(engine?.currentURL ?? XURLPolicy.homeURL)
+    }
+
+    /// Where Paste Link opens: a new column, or this one when the window has no room for another.
+    var pasteLinkTitle: String {
+        host?.canAddColumn == false ? "Paste Link in This Panel" : "Paste Link in New Panel"
+    }
+
+    /// Opens the X link on the clipboard (copied in Telegram, Mail…) as a new column, or in this column
+    /// when the window already has the most columns. Links to other sites never open; a `t.co` link
+    /// opens only when it leads to X.
+    @objc func pasteLink(_ sender: Any?) {
+        let pasteboard = NSPasteboard.general
+        let text = [pasteboard.string(forType: .URL), pasteboard.string(forType: .string)]
+            .compactMap { $0 }
+            .joined(separator: "\n")
+        switch XURLPolicy.pastedLink(in: text) {
+        case .page(let page):
+            openPastedPage(page)
+        case .shortLink(let link):
+            showNote("Checking the t.co link…")
+            Task { @MainActor [weak self] in
+                let destination = await LinkRouter.destination(ofShortLink: link)
+                guard let self else { return }
+                if let destination, let page = XURLPolicy.xPage(for: destination) {
+                    self.closeNote()
+                    self.openPastedPage(page)
+                } else {
+                    self.showNote(destination == nil ? "Couldn’t check the t.co link" : "That link doesn’t lead to X")
+                }
+            }
+        case nil:
+            showNote("No X link on the clipboard")
+        }
+    }
+
+    private func openPastedPage(_ page: URL) {
+        guard host?.canAddColumn == false else {
+            host?.column(self, openURLInNewWindow: page)
+            return
+        }
+        // Here, on this column's own Home page: Notifications and Search are shared with other columns.
+        noteActive()
+        if activeTab != .home { selectTab(.home) }
+        Self.logger.notice("Pasted link opens in this column")
+        Task { @MainActor [weak self] in
+            // A column that never showed Home starts that page now: wait for it (up to 10 s).
+            for _ in 0..<100 {
+                guard let self else { return }
+                if let home = self.tabEngines[.home] {
+                    await home.showLoadedPage(page)
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+        }
+    }
+
+    private var notePopover: NSPopover?
+    private var noteCloseWork: DispatchWorkItem?
+
+    /// A short message under the ••• button that goes away by itself.
+    private func showNote(_ text: String) {
+        closeNote()
+        let label = NSTextField(labelWithString: text)
+        label.font = .systemFont(ofSize: NSFont.systemFontSize)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        let content = NSViewController()
+        content.view = NSView()
+        content.view.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: content.view.leadingAnchor, constant: 14),
+            label.trailingAnchor.constraint(equalTo: content.view.trailingAnchor, constant: -14),
+            label.topAnchor.constraint(equalTo: content.view.topAnchor, constant: 10),
+            label.bottomAnchor.constraint(equalTo: content.view.bottomAnchor, constant: -10),
+        ])
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.animates = false
+        popover.contentViewController = content
+        popover.show(relativeTo: moreButton.bounds, of: moreButton, preferredEdge: .maxY)
+        notePopover = popover
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated { self?.closeNote() }
+        }
+        noteCloseWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: work)
+    }
+
+    private func closeNote() {
+        noteCloseWork?.cancel()
+        noteCloseWork = nil
+        notePopover?.close()
+        notePopover = nil
+    }
+
+    @objc func shareCurrentPage(_ sender: Any?) {
+        guard let target = XSharePolicy.shareablePage(for: engine?.currentURL) else { return }
+        let picker = NSSharingServicePicker(items: [target.url])
+        picker.show(relativeTo: moreButton.bounds, of: moreButton, preferredEdge: .maxY)
+    }
+
+    @objc private func shareContextTarget(_ sender: Any?) {
+        guard let url = contextMenuShareURL, let anchorView = contextMenuWebView else { return }
+        let point = contextMenuClickPoint ?? NSPoint(x: anchorView.bounds.midX, y: anchorView.bounds.midY)
+        let rect = NSRect(x: point.x, y: point.y, width: 1, height: 1)
+        let picker = NSSharingServicePicker(items: [url])
+        picker.show(relativeTo: rect, of: anchorView, preferredEdge: .minY)
+    }
+
+    @objc private func copyContextTargetLink(_ sender: Any?) {
+        guard let url = contextMenuShareURL else { return }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(url.absoluteString, forType: .string)
+        pasteboard.setString(url.absoluteString, forType: .URL)
+    }
+
+    @objc private func openContextTargetInSafari(_ sender: Any?) {
+        guard let url = contextMenuShareURL else { return }
+        LinkRouter.openOutside(url)
+    }
+
+    private func populateContextMenu(_ menu: NSMenu, event: NSEvent, engine: MinimalXWebEngine) {
+        guard let target = XSharePolicy.shareTarget(
+            contextPost: engine.lastContextPostURL,
+            currentPage: engine.currentURL
+        ) else {
+            contextMenuShareURL = nil
+            contextMenuClickPoint = nil
+            contextMenuWebView = nil
+            return
+        }
+        contextMenuShareURL = target.url
+        contextMenuWebView = engine.webView
+        contextMenuClickPoint = engine.webView.convert(event.locationInWindow, from: nil)
+
+        let noun = target.isPost ? "Post" : "Page"
+        if !menu.items.isEmpty {
+            menu.addItem(.separator())
+        }
+        let shareItem = NSMenuItem(title: "Share \(noun)…", action: #selector(shareContextTarget(_:)), keyEquivalent: "")
+        shareItem.target = self
+        menu.addItem(shareItem)
+
+        let copyItem = NSMenuItem(title: "Copy \(noun) Link", action: #selector(copyContextTargetLink(_:)), keyEquivalent: "")
+        copyItem.target = self
+        menu.addItem(copyItem)
+
+        let safariItem = NSMenuItem(title: "Open \(noun) in Safari", action: #selector(openContextTargetInSafari(_:)), keyEquivalent: "")
+        safariItem.target = self
+        menu.addItem(safariItem)
     }
 
     @objc private func selectDarkAppearance(_ sender: Any?) { host?.columnRequestsAppearance(.dark) }
     @objc private func selectLightAppearance(_ sender: Any?) { host?.columnRequestsAppearance(.light) }
     @objc private func selectSystemAppearance(_ sender: Any?) { host?.columnRequestsAppearance(.system) }
+    @objc private func toggleNotificationAlerts(_ sender: Any?) {
+        noteActive()
+        host?.columnRequestsToggleNotificationAlerts()
+    }
 
     /// Zoom applies to the whole column, so every tab matches.
     private func setZoom(_ zoom: CGFloat) {
@@ -489,7 +654,9 @@ final class ColumnController: NSObject {
                 // The shared pages were signed in with the data being cleared: close them (columns
                 // showing them fall back to Home); they start again at their root when next chosen.
                 self.sharedPages.reset()
+                WarmColumnPage.shared.reset()
                 self.pendingTabPages.removeAll()
+                self.host?.columnDidClearLocalSession(self)
                 if let home = self.tabEngines[.home] {
                     await home.clearLocalSession(reloadAfterClear: true, reseedDarkCookie: self.isResolvedDark)
                 }
@@ -528,14 +695,7 @@ final class ColumnController: NSObject {
         let isShared = SharedTabPages.isShared(tab)
         if isShared { sharedPages.beginCreating(tab) }
         let initialMinimal = !launchForcedFullX && preferences.minimalModeEnabled
-        let options = MinimalXEngineOptions(
-            initialMinimalModeEnabled: isMinimalModeEnabledForNewTab(default: initialMinimal),
-            initialHideInlineComposer: engine?.hideInlineComposer ?? preferences.hideInlineComposer,
-            healthCheckDelaySeconds: 8.0,
-            isInspectable: preferences.webInspectorEnabled,
-            presentPopupWindows: true,
-            autoRestoreMinimalAfterLogin: !launchForcedFullX
-        )
+        let options = engineOptions()
         let zoom = engine?.webView.pageZoom
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -544,7 +704,8 @@ final class ColumnController: NSObject {
                 let created = try await MinimalXWebEngine.make(
                     frame: self.webContainer.bounds,
                     websiteDataStore: .default(),
-                    options: options
+                    options: options,
+                    onExternalOpenURL: LinkRouter.openOutside
                 )
                 // The column may have closed while its engine was starting.
                 guard !self.isTornDown else {
@@ -576,6 +737,118 @@ final class ColumnController: NSObject {
                 self.bannerView.apply(state: .resourceWarning(error.localizedDescription))
             }
         }
+    }
+
+    /// Settings for a new page in this column: the column's Minimal / Full X and composer choices.
+    private func engineOptions() -> MinimalXEngineOptions {
+        let initialMinimal = !launchForcedFullX && preferences.minimalModeEnabled
+        return MinimalXEngineOptions(
+            initialMinimalModeEnabled: isMinimalModeEnabledForNewTab(default: initialMinimal),
+            initialHideInlineComposer: engine?.hideInlineComposer ?? preferences.hideInlineComposer,
+            healthCheckDelaySeconds: 8.0,
+            isInspectable: preferences.webInspectorEnabled,
+            presentPopupWindows: true,
+            autoRestoreMinimalAfterLogin: !launchForcedFullX,
+            opensPhotosNatively: true
+        )
+    }
+
+    var isDarkAppearance: Bool { isResolvedDark }
+
+    /// Starts a hidden Home page for the next new column (`WarmColumnPage`), out of any window.
+    func makePreloadedPage() async -> MinimalXWebEngine? {
+        guard !isTornDown else { return nil }
+        do {
+            let created = try await MinimalXWebEngine.make(
+                frame: webContainer.bounds,
+                websiteDataStore: .default(),
+                options: engineOptions(),
+                onExternalOpenURL: LinkRouter.openOutside
+            )
+            await created.loadHomeEnsuringThemeCookie(resolvedDark: isResolvedDark)
+            return created
+        } catch {
+            Self.logger.error("Preloaded page could not start: \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
+    }
+
+    /// Shows `page` in the preloaded page this column just took over: Home as it is, any other X page
+    /// through X's router. The page follows this column's current Minimal and composer settings.
+    func showPreloadedPage(at page: URL) {
+        guard let engine else { return }
+        let minimal = !launchForcedFullX && preferences.minimalModeEnabled
+        if engine.isMinimalModeEnabled != minimal { engine.setMinimalModeEnabled(minimal) }
+        if engine.hideInlineComposer != preferences.hideInlineComposer {
+            engine.setHideInlineComposer(preferences.hideInlineComposer)
+        }
+        engine.webView.isInspectable = preferences.webInspectorEnabled
+        guard !XURLPolicy.isHomeFeed(url: page) else { return }
+        isMovingPreloadedPage = true
+        Task { [weak self] in
+            await engine.showLoadedPage(page)
+            self?.isMovingPreloadedPage = false
+            self?.removePlaceholderIfReady()
+        }
+    }
+
+    // MARK: - Copy placeholder
+
+    /// A picture of this column's page, for a copy to show while its own page gets ready.
+    func snapshotOfPage(_ completion: @escaping @MainActor (NSImage?) -> Void) {
+        guard let webView = engine?.webView, !webView.isHidden, webView.bounds.width > 0 else {
+            completion(nil)
+            return
+        }
+        webView.takeSnapshot(with: nil) { image, _ in
+            MainActor.assumeIsolated { completion(image) }
+        }
+    }
+
+    /// Covers the page with `image` (a copy's source page) until the page is revealed and in place.
+    func showPlaceholderWhileLoading(_ image: NSImage) {
+        guard isWaitingForPage, placeholderView == nil else { return }
+        let imageView = NSImageView(image: image)
+        imageView.imageScaling = .scaleNone
+        imageView.imageAlignment = .alignTopLeft
+        imageView.wantsLayer = true
+        imageView.layer?.zPosition = 2
+        imageView.translatesAutoresizingMaskIntoConstraints = false
+        webContainer.addSubview(imageView)
+        NSLayoutConstraint.activate([
+            imageView.leadingAnchor.constraint(equalTo: webContainer.leadingAnchor),
+            imageView.trailingAnchor.constraint(equalTo: webContainer.trailingAnchor),
+            imageView.topAnchor.constraint(equalTo: webContainer.topAnchor),
+            imageView.bottomAnchor.constraint(equalTo: webContainer.bottomAnchor),
+        ])
+        placeholderView = imageView
+        // Never longer than this, even when X is very slow: a live page beats a still picture.
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.placeholderLimit) { [weak self] in
+            MainActor.assumeIsolated { self?.removePlaceholder() }
+        }
+    }
+
+    private static let placeholderLimit: TimeInterval = 12
+
+    private var isWaitingForPage: Bool {
+        guard let engine else { return true }
+        return engine.isContentCovered || isMovingPreloadedPage
+    }
+
+    private func removePlaceholderIfReady() {
+        guard placeholderView != nil, !isWaitingForPage else { return }
+        removePlaceholder()
+    }
+
+    private func removePlaceholder() {
+        guard let placeholder = placeholderView else { return }
+        placeholderView = nil
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.15
+            placeholder.animator().alphaValue = 0
+        }, completionHandler: {
+            MainActor.assumeIsolated { placeholder.removeFromSuperview() }
+        })
     }
 
     /// A new tab follows the column's current Minimal / Full X choice.
@@ -616,6 +889,7 @@ final class ColumnController: NSObject {
         webView.translatesAutoresizingMaskIntoConstraints = false
         webView.alphaValue = created.isContentCovered ? 0 : 1
         webView.isHidden = !isOnScreen(created)
+        created.applyAppearance(isDark: isResolvedDark, themeColor: created.pageThemeColor)
         webContainer.addSubview(webView, positioned: .below, relativeTo: pullIndicatorView)
         webView.layer?.zPosition = isOnScreen(created) ? 1 : 0
         NSLayoutConstraint.activate([
@@ -644,9 +918,28 @@ final class ColumnController: NSObject {
             guard let self else { return }
             self.host?.column(self, openURLInNewWindow: url)
         }
+        // Other sites open in the browser; a t.co link that leads back to X opens as a column here.
+        created.onExternalOpenURL = { [weak self] url in
+            LinkRouter.openFromX(url) { page in
+                guard let self else { return }
+                self.host?.column(self, openURLInNewWindow: page)
+            }
+        }
         created.onCloseRequested = { [weak self] in
             guard let self else { return }
             self.host?.columnPageRequestedClose(self)
+        }
+        created.onOpenPhotos = { [weak self, weak created] request in
+            guard let self, let created, self.isOnScreen(created) else { return }
+            self.presentPhotoViewer(request, from: created)
+        }
+        created.onPrefetchPhoto = { [weak self, weak created] url in
+            guard let self, let created, self.isOnScreen(created) else { return }
+            PhotoViewer.shared.prefetch(previewURL: url)
+        }
+        webView.onWillOpenContextMenu = { [weak self, weak created] menu, event in
+            guard let self, let created else { return }
+            self.populateContextMenu(menu, event: event, engine: created)
         }
         created.onBannerChange = { [weak self, weak created] state in
             guard let self, let created, self.isOnScreen(created) else { return }
@@ -681,8 +974,17 @@ final class ColumnController: NSObject {
         }
     }
 
+    private func presentPhotoViewer(_ request: XPhotoViewerRequest, from tabEngine: MinimalXWebEngine) {
+        PhotoViewer.shared.show(request)
+    }
+
     private func handleRevealChange(of tabEngine: MinimalXWebEngine, covered: Bool, reason: String) {
         let webView = tabEngine.webView
+        if !covered, isOnScreen(tabEngine) {
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated { self?.removePlaceholderIfReady() }
+            }
+        }
         if covered {
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0
@@ -695,6 +997,7 @@ final class ColumnController: NSObject {
         // The first signed-in feed in any column preloads the shared Notifications page.
         if tabEngines[.home] === tabEngine, XPageSection.of(tabEngine.currentURL) == .home {
             sharedPages.preloadNotificationsIfNeeded(from: self)
+            WarmColumnPage.shared.prepareSoon(from: self)
         }
         if isOnScreen(tabEngine) {
             logNavigationStateIfNeeded(for: tabEngine, forceWhenCoveredTransitions: true)
@@ -868,15 +1171,27 @@ final class ColumnController: NSObject {
         modeToggleButton.toolTip = minimal ? "Show Left Panel (⌘⇧M)" : "Hide Left Panel (⌘⇧M)"
     }
 
+    /// Page title used for X's unread count (preferring this column's Home tab). Only X's own pages
+    /// count: another site's title such as "(3) Inbox" is not an X unread count.
+    var unreadTitleSource: String? {
+        for candidate in [tabEngines[.home], engine] {
+            if let candidate, XURLPolicy.isXPage(candidate.currentURL) {
+                return candidate.webView.title
+            }
+        }
+        return nil
+    }
+
     /// Marks the tab on screen and X's unread count (from the Home page's title, else the page on screen).
     private func syncPageSwitcher() {
-        let title = tabEngines[.home]?.webView.title ?? engine?.webView.title
+        let title = unreadTitleSource
         let badge = XPageTitle.unreadBadgeText(fromTitle: title)
         if badge != lastLoggedBadge {
             Self.logger.notice("Unread badge \(badge ?? "none", privacy: .public)")
             lastLoggedBadge = badge
         }
         pageSwitcher.update(current: activeTab, unreadBadge: badge)
+        host?.columnUnreadStateDidChange(self)
     }
 
     /// Bakes the state color into the symbol so the white/grey state survives any button tinting.
@@ -919,10 +1234,31 @@ final class ColumnController: NSObject {
     private func makeActionsMenu() -> NSMenu {
         let menu = NSMenu(title: "Actions")
 
+        let pasteItem = NSMenuItem(title: pasteLinkTitle, action: #selector(pasteLink(_:)), keyEquivalent: "V")
+        pasteItem.keyEquivalentModifierMask = [.command, .shift]
+        pasteItem.target = self
+        menu.addItem(pasteItem)
+
+        let safariItem = NSMenuItem(title: "Open Current Page in Safari", action: #selector(openCurrentPageInSafari(_:)), keyEquivalent: "")
+        safariItem.target = self
+        menu.addItem(safariItem)
+
+        let shareItem = NSMenuItem(title: "Share…", action: #selector(shareCurrentPage(_:)), keyEquivalent: "")
+        shareItem.target = self
+        shareItem.isEnabled = XSharePolicy.shareablePage(for: engine?.currentURL) != nil
+        menu.addItem(shareItem)
+
+        menu.addItem(.separator())
+
         let composerItem = NSMenuItem(title: "Hide Composer", action: #selector(toggleHideInlineComposer(_:)), keyEquivalent: "")
         composerItem.target = self
         composerItem.state = isHideInlineComposerEnabled ? .on : .off
         menu.addItem(composerItem)
+
+        let alertsItem = NSMenuItem(title: "Notification Alerts", action: #selector(toggleNotificationAlerts(_:)), keyEquivalent: "")
+        alertsItem.target = self
+        alertsItem.state = preferences.notificationAlertsEnabled ? .on : .off
+        menu.addItem(alertsItem)
 
         let appearanceItem = NSMenuItem(title: "Appearance", action: nil, keyEquivalent: "")
         let appearanceMenu = NSMenu(title: "Appearance")
@@ -940,10 +1276,6 @@ final class ColumnController: NSObject {
         }
         appearanceItem.submenu = appearanceMenu
         menu.addItem(appearanceItem)
-
-        let safariItem = NSMenuItem(title: "Open Current Page in Safari", action: #selector(openCurrentPageInSafari(_:)), keyEquivalent: "")
-        safariItem.target = self
-        menu.addItem(safariItem)
 
         menu.addItem(.separator())
 
@@ -969,4 +1301,12 @@ final class ColumnContainerView: NSView {
 /// A column's toolbar strip. Dragging its empty space moves the window, like a title bar.
 final class ColumnBarView: NSView {
     override var mouseDownCanMoveWindow: Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        if event.clickCount == 1 {
+            window?.performDrag(with: event)
+        } else {
+            super.mouseDown(with: event)
+        }
+    }
 }

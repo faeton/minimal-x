@@ -56,6 +56,13 @@ public enum MinimalXColumnLayout {
         left ? source : source + 1
     }
 
+    /// With the window full, the column a link replaces: the last one, or the one before it when the
+    /// link came from the last column (so the page clicked on stays). Nil when nothing can be replaced.
+    public static func columnToReplace(openingFrom source: Int, count: Int) -> Int? {
+        guard count > 1, (0..<count).contains(source) else { return nil }
+        return source == count - 1 ? count - 2 : count - 1
+    }
+
     /// Window frame after adding one column. Grows right, or left when `left`, then slides back
     /// inside `visible` when the wider window would cross a screen edge.
     public static func frameAfterInsert(_ frame: CGRect, left: Bool, visible: CGRect) -> CGRect {

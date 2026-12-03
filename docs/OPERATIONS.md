@@ -49,7 +49,7 @@ swift test
 
 - Repository root: current working directory containing `Package.swift`, `Sources/MinimalXCore/Resources/`, and `scripts/bundle.sh`.
 - Default build configuration: SwiftPM `release` build for the host macOS architecture (`arm64`).
-- Default bundle metadata: `CFBundleName = Minimal X`, `CFBundleIdentifier = local.minimalx.app`, `CFBundleShortVersionString = 1.4.0`, `LSMinimumSystemVersion = 14.0`, ad-hoc code signature (`codesign --force --sign -`).
+- Default bundle metadata: `CFBundleName = Minimal X`, `CFBundleIdentifier = local.minimalx.app`, `CFBundleShortVersionString = 1.5.0`, `LSMinimumSystemVersion = 14.0`, ad-hoc code signature (`codesign --force --sign -`).
 - Default runtime appearance: Dark (`MinimalXAppearance.dark`), configurable in **View ▸ Appearance** (Dark / Light / Use System Setting).
 
 ## Outputs and Artifacts
@@ -96,7 +96,7 @@ swift test
 
 ## Success
 
-- `swift test` exits `0` with all 56 tests across 4 suites passing. The tests need a graphical login session (WebKit) but not network access.
+- `swift test` exits `0` with all 77 tests across 7 suites passing. The tests need a graphical login session (WebKit) but not network access.
 - `./scripts/bundle.sh` exits `0` and prints `Built launchable app: .../dist/Minimal X.app`.
 - `plutil -lint` reports `OK`.
 - `codesign --verify --strict --verbose=2` reports `valid on disk` and `satisfies its Designated Requirement`.
@@ -111,8 +111,15 @@ swift test
 
 ## Last Verified
 
-- Date: 2026-12-02
+- Date: 2026-12-03
 - Host: macOS 27.2.1 (arm64), Xcode 27.2, Swift 6.4.2
+- Verified: Local build with native macOS Quick Look photo viewer (`QLPreviewPanel`, no open animation), Share & Handoff, Dock badge & count-only notification alerts, and restored non-glass draggable header bar. `swift test` (69/69 in 7 suites), `./scripts/bundle.sh`, `plutil -lint`, and `codesign --verify --strict`.
+- Links and photo speed (TASK-041): clicked links to other sites open in a new column (`browsesWebInApp`), the 5-column limit replaces the last column, and photos open on the prefetched `large` size with per-size cache files. `swift test` (74 tests in 7 suites, including WebKit link-routing tests), bundle, and `codesign --verify --strict`. A by-hand pass on a signed-in feed (clicking links and photos) is still the user's.
+- Grok Edit image (TASK-047): a signed-in off-screen probe (same bundle ID, nothing opened) showed the button is `<a href="/i/grok-redirect?redirect_after_login=/imagine?…action=img_edit">` opened as a popup; it is now external. `swift test` (77 tests in 7 suites).
+- Paste Link (TASK-045, TASK-046 label, menu order, and This Panel at the 5-column limit): the default-browser mode (TASK-042) is removed; the bundle no longer declares `CFBundleURLTypes` (http/https) or HTML `CFBundleDocumentTypes`. `swift test` (76 tests in 7 suites, including pasted-link parsing), bundle, `plutil -lint`, `codesign --verify --strict`, `lsregister -f` on the dist app. Reading the clipboard by hand (and whether macOS shows its paste-permission prompt for it) is still the user's to try.
+- Instant photo viewer (TASK-044): a click opens Quick Look at once with a spinner (looping GIF) for photos still loading. `swift test` (75 tests in 7 suites); a standalone Quick Look harness showed the spinner animating and the photo replacing it in place via `reloadData` + `refreshCurrentPreviewItem`. A click on a signed-in feed is still the user's to try.
+- Other sites back to the browser, `t.co` resolution, copy placeholder (TASK-043): in-app web columns from TASK-041 removed at the user's request; `swift test` (74 tests in 7 suites).
+- Carousel photos, preloaded column page, links from other apps (TASK-042): `swift test` (77 tests in 7 suites). Live, on a slow connection: a cold launch with an X link restored the window and opened the link as a column; a later link took over the preloaded page (falling back to a full load while X was still signing in); a launch with only a non-X link passed it on and quit without windows, leaving the saved session unchanged. Test copies share the bundle ID, so unregister them from LaunchServices afterwards (`lsregister -u`): macOS may otherwise launch a stale copy for links.
 - Verified: V1.4 (`1.4.0`) `./scripts/bundle.sh`, `./scripts/package.sh`, `swift test` (56/56), `codesign --verify --strict` of the unzipped release app, and an isolated-copy live launch against `https://x.com` (shared Notifications preload, Search on first use, tab switching without new page loads).
 - Verified: V1.3 (`1.3.0`) `./scripts/bundle.sh`, `swift test` (49/49), `plutil -lint`, `codesign --verify --strict --verbose=2`, and isolated-copy live launch smoke test against `https://x.com`.
 - Verified: `./scripts/install.sh --dest <scratch>` and `./scripts/package.sh` from a copy of only the git-publishable files (fresh-clone equivalent); the unzipped release app passes `codesign --verify --strict`.

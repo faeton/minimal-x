@@ -37,6 +37,21 @@ extension XPageSection {
     }
 }
 
+extension XPageSection {
+    /// True for X pages a new column can show by taking over the hidden, already loaded Home page
+    /// and moving it there through X's own router: Home, posts, profiles, lists. Sign-in, settings,
+    /// overlays, the shared Notifications and Search pages, and other sites start a page of their own.
+    public static func opensInLoadedPage(_ url: URL?) -> Bool {
+        guard let url else { return false }
+        switch XURLPolicy.classify(url) {
+        case .minimalHome, .minimalThread, .minimalBrowse:
+            return tab(for: url) == .home
+        case .standardX, .overlayOnX, .authOrChallenge, .external, .blocked:
+            return false
+        }
+    }
+}
+
 /// One column's tabs, saved between runs: which tab was showing and the page each opened tab was on.
 /// Tabs that were never opened are absent and open at their root on first use.
 public struct MinimalXColumnTabs: Codable, Equatable, Sendable {

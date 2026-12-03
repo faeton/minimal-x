@@ -56,6 +56,8 @@ struct WebKitIntegrationTests {
                 backing: .buffered,
                 defer: false
             )
+            // Sideways swipes belong to the window's columns, never to Back/Forward.
+            #expect(created.webView.allowsBackForwardNavigationGestures == false)
             window.contentView = created.webView
             window.orderOut(nil)
             window.layoutIfNeeded()
@@ -2122,6 +2124,72 @@ struct WebKitIntegrationTests {
         #expect(harness.engine.currentURL?.path == "/home")
     }
 
+    @Test("Links from X to other sites (clicked, target=_blank, t.co, mail) go out of the app; X links become columns")
+    func externalLinksFromXLeaveTheApp() async throws {
+        let harness = try await FixtureHarness()
+        defer { harness.cleanup() }
+        var requested: [URL] = []
+        harness.engine.onOpenURLInNewWindow = { requested.append($0) }
+
+        try await harness.loadFixture(html: Self.loggedInHomeHTML(), url: "https://x.com/home")
+        _ = try await harness.engine.webView.evaluateJavaScript(#"""
+        (() => {
+          for (const href of ['https://example.com/story', 'mailto:someone@example.com']) {
+            const link = document.createElement('a');
+            link.href = href;
+            document.body.appendChild(link);
+            link.click();
+          }
+        })()
+        """#, in: nil, contentWorld: .defaultClient)
+        _ = try await harness.engine.webView.evaluateJavaScript(
+            #"void window.open("https://t.co/abc123", "_blank");"#, in: nil, contentWorld: .defaultClient
+        )
+        _ = try await harness.engine.webView.evaluateJavaScript(
+            #"void window.open("https://x.com/jack/status/20", "_blank");"#, in: nil, contentWorld: .defaultClient
+        )
+        try await harness.waitUntil(timeoutSeconds: 3.0) { harness.externalOpenedURLs.count == 3 && requested.count == 1 }
+        #expect(Set(harness.externalOpenedURLs.map(\.absoluteString)) == ["https://example.com/story", "mailto:someone@example.com", "https://t.co/abc123"])
+        #expect(requested.first?.absoluteString == "https://x.com/jack/status/20")
+        #expect(harness.engine.currentURL?.path == "/home")
+        #expect(harness.engine.activePopupCount == 0)
+    }
+
+    @Test("A loaded, signed-in page moves to another X page through X's router without reloading")
+    func loadedPageMovesThroughRouter() async throws {
+        let harness = try await FixtureHarness()
+        defer { harness.cleanup() }
+        try await harness.loadFixture(html: Self.loggedInHomeHTML(), url: "https://x.com/home")
+
+        // Stand-in for X's router: on popstate it renders the new page as a fresh section.
+        _ = try await harness.engine.webView.callAsyncJavaScript(#"""
+        window.__sameDocument = true;
+        window.addEventListener('popstate', () => {
+          setTimeout(() => {
+            const section = document.createElement('section');
+            section.id = 'routed-' + location.pathname.split('/').pop();
+            document.querySelector('[data-testid="primaryColumn"]').appendChild(section);
+          }, 50);
+        });
+        """#, arguments: [:], in: nil, contentWorld: .page)
+
+        await harness.engine.showLoadedPage(try #require(URL(string: "https://x.com/jack/status/20")))
+        try await harness.waitUntil(timeoutSeconds: 3.0) { harness.engine.currentURL?.path == "/jack/status/20" }
+        let probe = try await harness.engine.webView.callAsyncJavaScript(
+            "return { same: window.__sameDocument === true, routed: !!document.getElementById('routed-20') };",
+            arguments: [:], in: nil, contentWorld: .page
+        ) as? [String: Any]
+        #expect(probe?["same"] as? Bool == true)
+        #expect(probe?["routed"] as? Bool == true)
+
+        // The bridge refuses other sites and pages it cannot render, so native code falls back to a load.
+        let refused = try await harness.engine.webView.callAsyncJavaScript(
+            "return await globalThis.__minimalXBridge.navigateToPage('https://example.com/a');",
+            arguments: [:], in: nil, contentWorld: .defaultClient
+        ) as? Bool
+        #expect(refused == false)
+    }
+
     @Test("A page title change (X's unread count) notifies the app and yields the toolbar badge text")
     func titleChangeNotifiesState() async throws {
         let harness = try await FixtureHarness()
@@ -2220,5 +2288,144 @@ struct WebKitIntegrationTests {
 
         let parentAfter = await harness.engine.evaluateMinimalBridge(trigger: "parent-check")
         #expect(parentAfter?.minimalActive == true)
+    }
+
+    @Test("Intercepts plain photo clicks for native viewer while leaving modifier clicks, videos, and quoted photos isolated")
+    func nativePhotoViewerInterceptsPlainClickAndPassesModifiersAndVideos() async throws {
+        let harness = try await FixtureHarness(
+            options: MinimalXEngineOptions(
+                initialMinimalModeEnabled: true,
+                initialHideInlineComposer: true,
+                healthCheckDelaySeconds: 0,
+                isInspectable: false,
+                presentPopupWindows: false,
+                ruleListIdentifier: "local.minimalx.photos.\(UUID().uuidString)",
+                opensPhotosNatively: true
+            )
+        )
+        defer { harness.cleanup() }
+
+        var received: [XPhotoViewerRequest] = []
+        var prefetched: [URL] = []
+        harness.engine.onOpenPhotos = { received.append($0) }
+        harness.engine.onPrefetchPhoto = { prefetched.append($0) }
+
+        let photoFeedHTML = """
+        <!doctype html><html><head>\(Self.strictCSPMeta)</head><body>
+          <header role="banner"><button data-testid="SideNav_AccountSwitcher_Button">Me</button></header>
+          <main role="main"><div>
+            <div data-testid="primaryColumn">
+              <div role="tablist"><div role="tab" aria-selected="true">For you</div></div>
+              <div data-testid="cellInnerDiv">
+                <article data-testid="tweet" id="post-alice">
+                  <a href="/alice/status/101" id="alice-time-link"><time>1h</time></a>
+                  <a href="/alice/status/101/photo/1" id="photo-1" style="display:block;width:200px;height:120px;">
+                    <img src="https://pbs.twimg.com/media/Abc_123?format=jpg&name=small" alt="Sunset over sea" />
+                  </a>
+                  <a href="/alice/status/101/photo/2" id="photo-2" style="display:block;width:200px;height:120px;">
+                    <img src="https://pbs.twimg.com/media/Def-456?format=png&name=small" alt="Image" />
+                  </a>
+                  <a href="/alice/status/101/video/1" id="video-link">
+                    <img src="https://pbs.twimg.com/media/Vid_789?format=jpg&name=small" alt="Video" />
+                  </a>
+                  <div id="quoted-post">
+                    <a href="/bob/status/202" id="bob-time-link"><time>2h</time></a>
+                    <a href="/bob/status/202/photo/1" id="quoted-photo-1" style="display:block;width:160px;height:90px;">
+                      <img src="https://pbs.twimg.com/media/Qtd_999?format=jpg&name=small" alt="Quoted image" />
+                    </a>
+                  </div>
+                </article>
+              </div>
+            </div>
+            <div data-testid="sidebarColumn">Trends</div>
+          </div></main>
+        </body></html>
+        """
+
+        try await harness.loadFixture(html: photoFeedHTML, url: "https://x.com/home")
+
+        // 0. A photo the pointer only passes over (the feed scrolling under it) is not fetched; one it
+        //    rests on is, once per URL; pressing on a photo fetches it at once.
+        _ = try await harness.engine.webView.evaluateJavaScript(#"""
+        (() => {
+          document.querySelector('#photo-2 img').dispatchEvent(new Event('pointerover', { bubbles: true }));
+          document.querySelector('#alice-time-link').dispatchEvent(new Event('pointerover', { bubbles: true }));
+          const el = document.querySelector('#photo-1 img');
+          el.dispatchEvent(new Event('pointerover', { bubbles: true }));
+          el.dispatchEvent(new Event('pointerover', { bubbles: true }));
+        })()
+        """#, in: nil, contentWorld: .defaultClient)
+        try await harness.waitUntil(timeoutSeconds: 2.0) { prefetched.count == 1 }
+        #expect(prefetched.first?.absoluteString == "https://pbs.twimg.com/media/Abc_123?format=jpg&name=small")
+        _ = try await harness.engine.webView.evaluateJavaScript(#"""
+        (() => {
+          document.querySelector('#quoted-photo-1 img')
+            .dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 }));
+        })()
+        """#, in: nil, contentWorld: .defaultClient)
+        try await harness.waitUntil(timeoutSeconds: 2.0) { prefetched.count == 2 }
+        #expect(prefetched.last?.absoluteString == "https://pbs.twimg.com/media/Qtd_999?format=jpg&name=small")
+        #expect(!prefetched.contains { $0.absoluteString.contains("Def-456") })
+
+        // 1. Plain click on photo #2 intercepts event, keeps URL on /home, sends Alice's 2 photos only (not Bob's quoted photo).
+        let plainCancelled = try await harness.engine.webView.evaluateJavaScript(#"""
+        (() => {
+          const el = document.querySelector('#photo-2 img');
+          const ev = new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 });
+          el.dispatchEvent(ev);
+          return ev.defaultPrevented;
+        })()
+        """#, in: nil, contentWorld: .defaultClient) as? Bool
+        #expect(plainCancelled == true)
+
+        try await harness.waitUntil(timeoutSeconds: 3.0) { received.count == 1 }
+        let req = try #require(received.first)
+        #expect(req.postURL.absoluteString == "https://x.com/alice/status/101")
+        #expect(req.startIndex == 1)
+        #expect(req.photos.count == 2)
+        #expect(req.photos[0].fullURL.absoluteString == "https://pbs.twimg.com/media/Abc_123?format=jpg&name=4096x4096")
+        #expect(req.photos[0].altText == "Sunset over sea")
+        #expect(req.photos[1].fullURL.absoluteString == "https://pbs.twimg.com/media/Def-456?format=png&name=4096x4096")
+        #expect(req.photos[1].altText == nil)
+        #expect(harness.engine.currentURL?.path == "/home")
+
+        // 2. Cmd-click on photo #1 and plain click on video link are NOT intercepted.
+        let passthrough = try await harness.evalDict(#"""
+        (() => {
+          const photo = document.querySelector('#photo-1 img');
+          const cmdEv = new MouseEvent('click', { bubbles: true, cancelable: true, button: 0, metaKey: true });
+          photo.dispatchEvent(cmdEv);
+          const vid = document.querySelector('#video-link img');
+          const vidEv = new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 });
+          vid.dispatchEvent(vidEv);
+          return { cmdCancelled: cmdEv.defaultPrevented, vidCancelled: vidEv.defaultPrevented };
+        })()
+        """#)
+        #expect(passthrough["cmdCancelled"] as? Bool == false)
+        #expect(passthrough["vidCancelled"] as? Bool == false)
+        try? await Task.sleep(nanoseconds: 120_000_000)
+        #expect(received.count == 1)
+
+        // 3. Context-menu tracking reports the right-clicked post URL to native code.
+        _ = try await harness.engine.webView.evaluateJavaScript(#"""
+        (() => {
+          const el = document.querySelector('#photo-1 img');
+          el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+        })()
+        """#, in: nil, contentWorld: .defaultClient)
+        try await harness.waitUntil(timeoutSeconds: 2.0) {
+            harness.engine.lastContextPostURL?.absoluteString == "https://x.com/alice/status/101"
+        }
+
+        // Right-clicking outside any post clears lastContextPostURL so context menus fall back to the page.
+        _ = try await harness.engine.webView.evaluateJavaScript(#"""
+        (() => {
+          const tab = document.querySelector('[role="tab"]');
+          tab.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+        })()
+        """#, in: nil, contentWorld: .defaultClient)
+        try await harness.waitUntil(timeoutSeconds: 2.0) {
+            harness.engine.lastContextPostURL == nil
+        }
     }
 }

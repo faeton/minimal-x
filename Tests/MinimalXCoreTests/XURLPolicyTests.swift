@@ -407,6 +407,86 @@ struct MinimalXCorePolicyTests {
         #expect(XURLPolicy.decidePopup(destinationURL: fileURL) == .cancel)
     }
 
+    @Test("Links to other sites always open in the browser; only X pages stay in the app")
+    func otherSitesOpenInBrowser() throws {
+        let article = try #require(URL(string: "https://example.com/story"))
+        let shortLink = try #require(URL(string: "https://t.co/abc123"))
+        let post = try #require(URL(string: "https://x.com/jack/status/20"))
+        #expect(XURLPolicy.decideNavigation(url: article, isMainFrame: true, isPopupWindow: false) == .openExternally(article))
+        #expect(XURLPolicy.decideNavigation(url: shortLink, isMainFrame: true, isPopupWindow: false) == .openExternally(shortLink))
+        #expect(XURLPolicy.decideNavigation(url: post, isMainFrame: true, isPopupWindow: false) == .allowInApp)
+        #expect(XURLPolicy.decidePopup(destinationURL: article) == .openExternally(article))
+        #expect(XURLPolicy.decidePopup(destinationURL: shortLink) == .openExternally(shortLink))
+        #expect(XURLPolicy.decidePopup(destinationURL: post) == .openInNewColumn(post))
+    }
+
+    @Test("Grok's Edit image link opens in the browser once, never as a column")
+    func grokHandOffOpensInBrowser() throws {
+        let edit = try #require(URL(string: "https://x.com/i/grok-redirect?redirect_after_login=%2Fimagine%3Fparent_x_post_id%3D20%26action%3Dimg_edit"))
+        #expect(XURLPolicy.classify(edit) == .external)
+        #expect(XURLPolicy.decidePopup(destinationURL: edit) == .openExternally(edit))
+        #expect(XURLPolicy.decideNavigation(url: edit, isMainFrame: true, isPopupWindow: false) == .openExternally(edit))
+        #expect(XURLPolicy.pastedLink(in: edit.absoluteString) == nil)
+        // Grok's own X page is still an X page.
+        let grok = try #require(URL(string: "https://x.com/i/grok"))
+        #expect(XURLPolicy.decidePopup(destinationURL: grok) == .openInNewColumn(grok))
+    }
+
+    @Test("Paste Link finds the first X link in pasted text and nothing else")
+    func pastedLinks() throws {
+        func page(_ string: String) throws -> XPastedLink { .page(try #require(URL(string: string))) }
+        #expect(XURLPolicy.pastedLink(in: "https://x.com/jack/status/20") == (try page("https://x.com/jack/status/20")))
+        #expect(XURLPolicy.pastedLink(in: "  https://x.com/jack/status/20?s=46\n") == (try page("https://x.com/jack/status/20?s=46")))
+        #expect(XURLPolicy.pastedLink(in: "http://twitter.com/jack") == (try page("https://twitter.com/jack")))
+        #expect(XURLPolicy.pastedLink(in: "https://mobile.twitter.com/jack/status/20") == (try page("https://mobile.twitter.com/jack/status/20")))
+        #expect(XURLPolicy.pastedLink(in: "x.com/jack/status/20") == (try page("https://x.com/jack/status/20")))
+        // A message with a link in it: other sites are skipped, the X link wins.
+        #expect(XURLPolicy.pastedLink(in: "see https://example.com/a and https://x.com/jack/status/20 lol") == (try page("https://x.com/jack/status/20")))
+        // Preview mirrors go back to x.com.
+        #expect(XURLPolicy.pastedLink(in: "https://fxtwitter.com/jack/status/20") == (try page("https://x.com/jack/status/20")))
+        #expect(XURLPolicy.pastedLink(in: "https://d.fixupx.com/jack/status/20?lang=en") == (try page("https://x.com/jack/status/20")))
+        #expect(XURLPolicy.pastedLink(in: "https://vxtwitter.com/jack/status/20") == (try page("https://x.com/jack/status/20")))
+        // t.co is looked up before anything opens.
+        #expect(XURLPolicy.pastedLink(in: "https://t.co/abc123") == .shortLink(try #require(URL(string: "https://t.co/abc123"))))
+        #expect(XURLPolicy.pastedLink(in: "http://t.co/abc123") == .shortLink(try #require(URL(string: "https://t.co/abc123"))))
+        // Nothing else opens.
+        #expect(XURLPolicy.pastedLink(in: "https://example.com/story") == nil)
+        #expect(XURLPolicy.pastedLink(in: "https://notx.com/jack") == nil)
+        #expect(XURLPolicy.pastedLink(in: "https://x.com.evil.example/jack") == nil)
+        #expect(XURLPolicy.pastedLink(in: "https://x.com@evil.example/") == nil)
+        #expect(XURLPolicy.pastedLink(in: "javascript:alert(1)") == nil)
+        #expect(XURLPolicy.pastedLink(in: "just some words") == nil)
+        #expect(XURLPolicy.pastedLink(in: "") == nil)
+        // A t.co destination counts only when it is an X page.
+        #expect(XURLPolicy.xPage(for: try #require(URL(string: "https://x.com/jack/status/20"))) != nil)
+        #expect(XURLPolicy.xPage(for: try #require(URL(string: "https://blog.example.com/post"))) == nil)
+    }
+
+    @Test("t.co destinations come from the redirect or the meta refresh, http(s) only")
+    func shortLinkDestinations() throws {
+        let link = try #require(URL(string: "https://t.co/abc123"))
+        #expect(XURLPolicy.shortLinkDestination(statusCode: 301, location: "https://x.com/jack/status/20", body: nil, from: link)?.absoluteString == "https://x.com/jack/status/20")
+        #expect(XURLPolicy.shortLinkDestination(statusCode: 302, location: "https://blog.example.com/a?b=1", body: nil, from: link)?.absoluteString == "https://blog.example.com/a?b=1")
+        let page = #"<head><noscript><META http-equiv="refresh" content="0;URL=https://blog.example.com/post?x=1&amp;y=2"></noscript><title>https://blog.example.com/post</title></head>"#
+        #expect(XURLPolicy.shortLinkDestination(statusCode: 200, location: nil, body: page, from: link)?.absoluteString == "https://blog.example.com/post?x=1&y=2")
+        #expect(XURLPolicy.shortLinkDestination(statusCode: 301, location: "javascript:alert(1)", body: nil, from: link) == nil)
+        #expect(XURLPolicy.shortLinkDestination(statusCode: 301, location: "https://x.com@evil.example/", body: nil, from: link) == nil)
+        #expect(XURLPolicy.shortLinkDestination(statusCode: 301, location: nil, body: nil, from: link) == nil)
+        #expect(XURLPolicy.shortLinkDestination(statusCode: 404, location: nil, body: "<html></html>", from: link) == nil)
+        #expect(XURLPolicy.shortLinkDestination(statusCode: 200, location: nil, body: "<html>no refresh</html>", from: link) == nil)
+    }
+
+    @Test("A full window makes way for a new link column by dropping the last column, never the source")
+    func columnToReplaceAtLimit() {
+        let count = MinimalXColumnLayout.maxColumnsPerWindow
+        #expect(MinimalXColumnLayout.columnToReplace(openingFrom: 0, count: count) == count - 1)
+        #expect(MinimalXColumnLayout.columnToReplace(openingFrom: 2, count: count) == count - 1)
+        #expect(MinimalXColumnLayout.columnToReplace(openingFrom: count - 2, count: count) == count - 1)
+        #expect(MinimalXColumnLayout.columnToReplace(openingFrom: count - 1, count: count) == count - 2)
+        #expect(MinimalXColumnLayout.columnToReplace(openingFrom: 0, count: 1) == nil)
+        #expect(MinimalXColumnLayout.columnToReplace(openingFrom: 7, count: count) == nil)
+    }
+
     @Test("Parses Safari Info.plist version and falls back safely on malformed input")
     func userAgentFormatting() throws {
         let validPlist = """

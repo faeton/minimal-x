@@ -7,6 +7,7 @@ import MinimalXCore
 final class MainMenuBuilder {
     private(set) var minimalModeItem: NSMenuItem?
     private(set) var hideComposerItem: NSMenuItem?
+    private(set) var notificationAlertsItem: NSMenuItem?
     private(set) var webInspectorItem: NSMenuItem?
     private var appearanceItems: [MinimalXAppearance: NSMenuItem] = [:]
 
@@ -80,6 +81,14 @@ final class MainMenuBuilder {
         )
         hideComposerItem = hideComposer
         viewMenu.addItem(hideComposer)
+
+        let notificationAlerts = NSMenuItem(
+            title: "Notification Alerts",
+            action: #selector(MainWindowController.toggleNotificationAlerts(_:)),
+            keyEquivalent: ""
+        )
+        notificationAlertsItem = notificationAlerts
+        viewMenu.addItem(notificationAlerts)
 
         let appearanceMenuItem = NSMenuItem(title: "Appearance", action: nil, keyEquivalent: "")
         let appearanceMenu = NSMenu(title: "Appearance")
@@ -182,6 +191,14 @@ final class MainMenuBuilder {
         openSafari.keyEquivalentModifierMask = [.command, .shift]
         navMenu.addItem(openSafari)
 
+        let pasteLink = NSMenuItem(
+            title: "Paste Link in New Panel",
+            action: #selector(MainWindowController.pasteLink(_:)),
+            keyEquivalent: "V"
+        )
+        pasteLink.keyEquivalentModifierMask = [.command, .shift]
+        navMenu.addItem(pasteLink)
+
         navMenuItem.submenu = navMenu
         mainMenu.addItem(navMenuItem)
 
@@ -215,6 +232,7 @@ final class MainMenuBuilder {
     func syncState(from controller: MainWindowController) {
         minimalModeItem?.state = controller.isMinimalModeEnabled ? .on : .off
         hideComposerItem?.state = controller.isHideInlineComposerEnabled ? .on : .off
+        notificationAlertsItem?.state = controller.isNotificationAlertsEnabled ? .on : .off
         webInspectorItem?.state = controller.isWebInspectorEnabled ? .on : .off
         for (option, item) in appearanceItems {
             item.state = (option == controller.currentAppearance) ? .on : .off

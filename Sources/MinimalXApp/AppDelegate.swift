@@ -6,14 +6,15 @@ import WebKit
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let preferences = MinimalXPreferences()
     private let menuBuilder = MainMenuBuilder()
+    private let notificationManager = NotificationManager()
     private var mainWindowController: MainWindowController?
     private var secondaryWindowControllers: [MainWindowController] = []
     private var keyWindowObserver: NSObjectProtocol?
-
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         // Apply saved appearance (default: Dark) before creating any windows to prevent a light flash.
         NSApp.appearance = preferences.appearance.nsAppearance()
+        configureNotificationManager()
 
         let optionHeldAtLaunch = NSEvent.modifierFlags.contains(.option)
         // Reopen every window from the previous run: the first snapshot drives the main window.
@@ -63,6 +64,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        PhotoViewer.shared.clearCacheAndClose()
+        guard mainWindowController != nil else { return }
         saveWindowSession()
     }
 
@@ -84,12 +87,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         false
     }
 
+    private func configureNotificationManager() {
+        notificationManager.onOpenNotifications = { [weak self] in
+            self?.openNotificationsFromAlert()
+        }
+        notificationManager.isNotificationsTabVisibleInFrontWindow = { [weak self] in
+            guard let self else { return false }
+            let front = (NSApp.keyWindow?.windowController as? MainWindowController) ?? self.mainWindowController
+            return front?.isShowingNotificationsTab == true
+        }
+        notificationManager.start()
+    }
+
+    private func openNotificationsFromAlert() {
+        let target = (NSApp.keyWindow?.windowController as? MainWindowController)
+            ?? mainWindowController
+            ?? secondaryWindowControllers.first
+        guard let target else { return }
+        target.showWindow(nil)
+        target.window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        target.openNotifications(nil)
+    }
+
+    private func syncNotificationsAndDockBadge() {
+        let controllers = [mainWindowController].compactMap { $0 } + secondaryWindowControllers
+        let titles = controllers.flatMap(\.columnUnreadTitles)
+        notificationManager.updateUnread(
+            titles: titles,
+            alertsEnabled: preferences.notificationAlertsEnabled
+        )
+    }
+
     private func configureWindowController(_ controller: MainWindowController) {
         controller.onMenuStateNeedsUpdate = { [weak self, weak controller] in
             guard let self, let controller else { return }
             if NSApp.keyWindow == nil || NSApp.keyWindow === controller.window {
                 self.menuBuilder.syncState(from: controller)
             }
+        }
+        controller.onUnreadStateDidChange = { [weak self] in
+            self?.syncNotificationsAndDockBadge()
+        }
+        controller.onSessionCleared = { [weak self] in
+            PhotoViewer.shared.clearCacheAndClose()
+            self?.notificationManager.resetSession()
         }
         controller.onOpenChildEngine = { [weak self] childEngine, _, parent in
             self?.presentSecondaryWindow(
@@ -129,6 +171,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let main = self?.mainWindowController {
                 self?.menuBuilder.syncState(from: main)
             }
+            self?.syncNotificationsAndDockBadge()
         }
         secondaryWindowControllers.append(child)
         configureWindowController(child)

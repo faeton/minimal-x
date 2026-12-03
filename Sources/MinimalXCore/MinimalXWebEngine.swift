@@ -19,6 +19,8 @@ public struct MinimalXEngineOptions: Sendable {
     public var autoRestoreMinimalAfterLogin: Bool
     /// Seconds after a finished full load that X may stay on its splash logo before recovery (0 disables).
     public var stallTimeoutSeconds: TimeInterval
+    /// Plain clicks on a post's photos go to `onOpenPhotos` (the native viewer) instead of X's overlay.
+    public var opensPhotosNatively: Bool
 
     public init(
         initialMinimalModeEnabled: Bool = true,
@@ -33,7 +35,8 @@ public struct MinimalXEngineOptions: Sendable {
         revealComposerGrace: TimeInterval = 0.25,
         startCovered: Bool = true,
         autoRestoreMinimalAfterLogin: Bool = true,
-        stallTimeoutSeconds: TimeInterval = 8.0
+        stallTimeoutSeconds: TimeInterval = 8.0,
+        opensPhotosNatively: Bool = false
     ) {
         self.initialMinimalModeEnabled = initialMinimalModeEnabled
         self.initialHideInlineComposer = initialHideInlineComposer
@@ -48,6 +51,7 @@ public struct MinimalXEngineOptions: Sendable {
         self.startCovered = startCovered
         self.autoRestoreMinimalAfterLogin = autoRestoreMinimalAfterLogin
         self.stallTimeoutSeconds = stallTimeoutSeconds
+        self.opensPhotosNatively = opensPhotosNatively
     }
 }
 
@@ -77,6 +81,8 @@ public final class MinimalXWebEngine: NSObject {
     public private(set) var isPullRefreshing: Bool = false
     public private(set) var pageThemeColor: NSColor?
     public private(set) var contentRuleListInstalled: Bool
+    /// The X post URL under the user's most recent right-click, if any.
+    public private(set) var lastContextPostURL: URL?
 
     public var isContentCovered: Bool { revealGate.isContentCovered }
     public var activePopupCount: Int { popupControllers.count }
@@ -106,6 +112,10 @@ public final class MinimalXWebEngine: NSObject {
     public var onOpenURLInNewWindow: ((URL) -> Void)?
     /// Called when `window.close()` requests closing this engine's window.
     public var onCloseRequested: (() -> Void)?
+    /// A plain click on a post's photo (only with `opensPhotosNatively`).
+    public var onOpenPhotos: ((XPhotoViewerRequest) -> Void)?
+    /// A hover over a post's photo (only with `opensPhotosNatively`) so the app can prefetch before click.
+    public var onPrefetchPhoto: ((URL) -> Void)?
 
     private let options: MinimalXEngineOptions
     private let compiledRuleList: WKContentRuleList?
@@ -177,7 +187,8 @@ public final class MinimalXWebEngine: NSObject {
             minimalEnabled: options.initialMinimalModeEnabled && ruleListInstalled,
             hideComposer: options.initialHideInlineComposer,
             layoutCSS: assets.layoutCSS,
-            provisionalMaxMs: options.provisionalMaxMs
+            provisionalMaxMs: options.provisionalMaxMs,
+            opensPhotosNatively: options.opensPhotosNatively
         )
         contentController.addUserScript(
             WKUserScript(
@@ -199,7 +210,9 @@ public final class MinimalXWebEngine: NSObject {
         configuration.userContentController = contentController
 
         let webView = MinimalXWebView(frame: frame, configuration: configuration)
-        webView.allowsBackForwardNavigationGestures = true
+        // Sideways swipes scroll the window's columns instead (see `MinimalXWebView`); Back and
+        // Forward stay on the menu and X's own controls.
+        webView.allowsBackForwardNavigationGestures = false
         webView.isInspectable = options.isInspectable
 
         let engine = MinimalXWebEngine(
@@ -244,6 +257,8 @@ public final class MinimalXWebEngine: NSObject {
         childOptions.initialHideInlineComposer = hideInlineComposer
         childOptions.isInspectable = webView.isInspectable
         childOptions.startCovered = startCovered
+        // Popups (sign-in) keep X's own photo viewer: nothing listens for photos there.
+        childOptions.opensPhotosNatively = false
 
         let childContentController = WKUserContentController()
         if let compiledRuleList {
@@ -254,7 +269,8 @@ public final class MinimalXWebEngine: NSObject {
             minimalEnabled: childOptions.initialMinimalModeEnabled && ruleListInstalled,
             hideComposer: childOptions.initialHideInlineComposer,
             layoutCSS: assets.layoutCSS,
-            provisionalMaxMs: childOptions.provisionalMaxMs
+            provisionalMaxMs: childOptions.provisionalMaxMs,
+            opensPhotosNatively: childOptions.opensPhotosNatively
         )
         childContentController.addUserScript(
             WKUserScript(
@@ -275,7 +291,7 @@ public final class MinimalXWebEngine: NSObject {
         configuration.userContentController = childContentController
 
         let childWebView = MinimalXWebView(frame: frame, configuration: configuration)
-        childWebView.allowsBackForwardNavigationGestures = true
+        childWebView.allowsBackForwardNavigationGestures = false
         childWebView.isInspectable = childOptions.isInspectable
 
         let childEngine = MinimalXWebEngine(
@@ -352,6 +368,7 @@ public final class MinimalXWebEngine: NSObject {
         }
         popupControllers.removeAll()
         webView.onScrollWheelSample = nil
+        webView.onWillOpenContextMenu = nil
         userContentController?.removeScriptMessageHandler(
             forName: Self.messageHandlerName,
             contentWorld: .defaultClient
@@ -457,6 +474,26 @@ public final class MinimalXWebEngine: NSObject {
             contentWorld: .defaultClient
         ) as? Bool
         Self.logger.notice("\(name, privacy: .public) opened via \(switched == true ? "in-app router" : "full load", privacy: .public)")
+        if switched != true {
+            loadURL(url)
+        }
+    }
+
+    /// Shows another X page in this already loaded page: through X's own router when the page is
+    /// signed in and renders it within a few seconds (no reload, so it appears at once), otherwise
+    /// with a full load. Used when a new column takes over the hidden, preloaded Home page.
+    public func showLoadedPage(_ url: URL) async {
+        guard XURLPolicy.isXPage(url) else {
+            loadURL(url)
+            return
+        }
+        let switched = try? await webView.callAsyncJavaScript(
+            "return globalThis.__minimalXBridge && globalThis.__minimalXBridge.navigateToPage ? await globalThis.__minimalXBridge.navigateToPage(href) : false",
+            arguments: ["href": url.absoluteString],
+            in: nil,
+            contentWorld: .defaultClient
+        ) as? Bool
+        Self.logger.notice("Loaded page moved via \(switched == true ? "X's router" : "full load", privacy: .public)")
         if switched != true {
             loadURL(url)
         }
@@ -582,6 +619,7 @@ public final class MinimalXWebEngine: NSObject {
         }
 
         lastPageState = nil
+        lastContextPostURL = nil
         isAtTop = true
         noteAuthOrSignedOutFlow()
         bannerDismissedForURL = nil
@@ -718,7 +756,8 @@ public final class MinimalXWebEngine: NSObject {
             minimalEnabled: effectiveMinimalEnabled,
             hideComposer: effectiveHideComposer,
             layoutCSS: assets.layoutCSS,
-            provisionalMaxMs: options.provisionalMaxMs
+            provisionalMaxMs: options.provisionalMaxMs,
+            opensPhotosNatively: options.opensPhotosNatively
         )
         contentController.addUserScript(
             WKUserScript(
@@ -781,6 +820,7 @@ public final class MinimalXWebEngine: NSObject {
 
         if previous != url?.absoluteString {
             bannerDismissedForURL = nil
+            lastContextPostURL = nil
         }
 
         if let url {
@@ -1039,7 +1079,8 @@ public final class MinimalXWebEngine: NSObject {
         minimalEnabled: Bool,
         hideComposer: Bool,
         layoutCSS: String,
-        provisionalMaxMs: Int
+        provisionalMaxMs: Int,
+        opensPhotosNatively: Bool
     ) -> String {
         let literal = jsonConfigObject(
             minimalEnabled: minimalEnabled,
@@ -1047,7 +1088,7 @@ public final class MinimalXWebEngine: NSObject {
             layoutCSS: layoutCSS,
             provisionalMaxMs: provisionalMaxMs
         )
-        return "globalThis.__minimalXInitialConfig = \(literal);"
+        return "globalThis.__minimalXInitialConfig = \(literal); globalThis.__minimalXInitialConfig.photoViewer = \(opensPhotosNatively);"
     }
 
     private static func jsonConfigObject(
@@ -1092,6 +1133,41 @@ extension MinimalXWebEngine: WKScriptMessageHandler {
               message.webView === self.webView,
               message.frameInfo.isMainFrame,
               let dictionary = message.body as? [String: Any] else {
+            return
+        }
+
+        if dictionary["kind"] as? String == "contextPost" {
+            if let raw = dictionary["post"] as? String,
+               let url = URL(string: raw),
+               XPhotoViewerRequest.isPostURL(url) {
+                lastContextPostURL = url
+            } else {
+                lastContextPostURL = nil
+            }
+            return
+        }
+
+        if dictionary["kind"] as? String == "prefetchPhoto" {
+            guard options.opensPhotosNatively else { return }
+            if let raw = dictionary["url"] as? String,
+               let url = URL(string: raw),
+               XMediaURL.isPhoto(url) {
+                onPrefetchPhoto?(url)
+            }
+            return
+        }
+
+        if dictionary["kind"] as? String == "openPhotos" {
+            guard options.opensPhotosNatively else { return }
+            if let request = XPhotoViewerRequest.parse(dictionary) {
+                onOpenPhotos?(request)
+            } else if let href = (dictionary["href"] as? String).flatMap(URL.init(string:)),
+                      XURLPolicy.classify(href) != .external, XURLPolicy.classify(href) != .blocked {
+                // The page's photo did not pass the checks: open it the way X would have.
+                let count = (dictionary["photos"] as? [Any])?.count ?? 0
+                Self.logger.notice("Photo click not viewable natively (photos=\(count)); opening X's viewer")
+                loadURL(href)
+            }
             return
         }
 
@@ -1150,6 +1226,7 @@ extension MinimalXWebEngine: WKNavigationDelegate {
     public func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         guard webView === self.webView else { return }
         isAtTop = true
+        lastContextPostURL = nil
         stallWatchdogTask?.cancel()
         stallWatchdogTask = nil
         if !effectiveMinimalEnabled && revealGate.isArmedForNextCommit {

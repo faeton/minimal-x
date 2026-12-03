@@ -26,13 +26,32 @@ public enum XPageSection: String, CaseIterable, Sendable {
     }
 }
 
+/// A parsed unread notification count from X's page title, such as `(3)` or `(20+)`.
+public struct XUnreadCount: Equatable, Sendable {
+    public let value: Int
+    public let isLowerBound: Bool
+
+    public init(value: Int, isLowerBound: Bool = false) {
+        self.value = value
+        self.isLowerBound = isLowerBound
+    }
+
+    /// Badge text capped at `XPageTitle.maxBadgeCount` ("3", "20+", "99+").
+    public var badgeText: String {
+        if value > XPageTitle.maxBadgeCount {
+            return "\(XPageTitle.maxBadgeCount)+"
+        }
+        return isLowerBound ? "\(value)+" : "\(value)"
+    }
+}
+
 /// Reads X's unread count from its page title, which X writes as "(3) Home / X".
 public enum XPageTitle {
     /// Most a badge shows before switching to "99+".
     public static let maxBadgeCount = 99
 
-    /// Text for the unread badge ("3", "20+", "99+"), or nil when the title carries no count or a count of zero.
-    public static func unreadBadgeText(fromTitle title: String?) -> String? {
+    /// Parsed unread count from a page title, or nil when the title carries no count or zero.
+    public static func unreadCount(fromTitle title: String?) -> XUnreadCount? {
         guard let title, title.hasPrefix("(") else { return nil }
         let inside = title.dropFirst().prefix { $0 != ")" }
         guard inside.count < title.count - 1 else { return nil } // no closing parenthesis
@@ -42,9 +61,11 @@ public enum XPageTitle {
               let count = Int(digits), count > 0 else {
             return nil
         }
-        if count > maxBadgeCount {
-            return "\(maxBadgeCount)+"
-        }
-        return hasPlus ? "\(count)+" : "\(count)"
+        return XUnreadCount(value: count, isLowerBound: hasPlus)
+    }
+
+    /// Text for the unread badge ("3", "20+", "99+"), or nil when the title carries no count or a count of zero.
+    public static func unreadBadgeText(fromTitle title: String?) -> String? {
+        unreadCount(fromTitle: title)?.badgeText
     }
 }

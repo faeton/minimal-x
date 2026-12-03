@@ -122,6 +122,10 @@ final class MinimalXBannerView: NSView {
         addSubview(stackView)
         addSubview(separator)
 
+        // Gives way while the banner is collapsed to zero height (AppKit logged a conflict otherwise).
+        let separatorBottom = separator.bottomAnchor.constraint(equalTo: bottomAnchor)
+        separatorBottom.priority = NSLayoutConstraint.Priority(999)
+
         NSLayoutConstraint.activate([
             stackView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
             stackView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
@@ -129,7 +133,7 @@ final class MinimalXBannerView: NSView {
             stackView.bottomAnchor.constraint(equalTo: separator.topAnchor, constant: -7),
             separator.leadingAnchor.constraint(equalTo: leadingAnchor),
             separator.trailingAnchor.constraint(equalTo: trailingAnchor),
-            separator.bottomAnchor.constraint(equalTo: bottomAnchor),
+            separatorBottom,
         ])
     }
 

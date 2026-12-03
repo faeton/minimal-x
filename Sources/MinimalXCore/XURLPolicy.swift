@@ -27,6 +27,14 @@ public enum XNavigationDecision: Sendable, Equatable {
     case cancel
 }
 
+/// The X link found in pasted text (Paste Link).
+public enum XPastedLink: Sendable, Equatable {
+    /// An X page, over https: opens as a new column.
+    case page(URL)
+    /// A `t.co` link: opens only when it turns out to lead to an X page.
+    case shortLink(URL)
+}
+
 /// Policy decision for `WKUIDelegate.webView(_:createWebViewWith:for:windowFeatures:)`.
 public enum XPopupDecision: Sendable, Equatable {
     /// Sign-in and blank popups: a real popup window that keeps `window.opener` (OAuth needs it).
@@ -72,6 +80,11 @@ public enum XURLPolicy {
         ("arkoselabs.com", true),
         ("funcaptcha.com", true),
         ("challenges.cloudflare.com", false),
+    ]
+
+    /// X pages that exist only to forward to another site: they open in the browser, never a column.
+    private static let handOffPaths: Set<String> = [
+        "/i/grok-redirect",
     ]
 
     private static let authPathPrefixes: [String] = [
@@ -195,6 +208,10 @@ public enum XURLPolicy {
             }
             if isXOrigin(url) {
                 let path = normalizedPath(for: url)
+                if handOffPaths.contains(path) {
+                    // Pages that only send the browser on to another site (Grok's "Edit image").
+                    return .external
+                }
                 if isAuthPath(path) {
                     return .authOrChallenge
                 }
@@ -249,6 +266,7 @@ public enum XURLPolicy {
     }
 
     /// Decides whether a navigation action should stay in-app, open in the system browser, or be canceled.
+    /// X pages stay in the app; every other site (and `t.co`, which the app resolves first) goes out.
     public static func decideNavigation(
         url: URL?,
         isMainFrame: Bool,
@@ -271,13 +289,95 @@ public enum XURLPolicy {
         case .minimalHome, .minimalThread, .minimalBrowse, .overlayOnX, .standardX, .authOrChallenge:
             return .allowInApp
         case .external:
-            if isPopupWindow, let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" {
-                return .openExternally(url)
-            }
             return .openExternally(url)
         case .blocked:
             return .cancel
         }
+    }
+
+    /// Where a `t.co` response leads: its redirect `Location`, or the URL in the meta refresh of the
+    /// page t.co serves to browsers. Only http(s) destinations count; nil when neither is there.
+    public static func shortLinkDestination(statusCode: Int, location: String?, body: String?, from shortLink: URL) -> URL? {
+        func web(_ raw: String?) -> URL? {
+            guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty,
+                  let url = URL(string: raw, relativeTo: shortLink)?.absoluteURL,
+                  let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
+                  url.user == nil, url.password == nil, url.host != nil else {
+                return nil
+            }
+            return url
+        }
+        if (300...399).contains(statusCode) {
+            return web(location)
+        }
+        guard (200...299).contains(statusCode), let body else { return nil }
+        let pattern = #"<meta[^>]+http-equiv=["']?refresh["']?[^>]+content=["']?\s*\d+\s*;\s*url=([^"'>\s]+)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+              let match = regex.firstMatch(in: body, range: NSRange(body.startIndex..., in: body)),
+              let range = Range(match.range(at: 1), in: body) else {
+            return nil
+        }
+        return web(String(body[range]).replacingOccurrences(of: "&amp;", with: "&"))
+    }
+
+    /// True for any page served by X itself, including sign-in and challenge pages.
+    public static func isXPage(_ url: URL?) -> Bool {
+        guard let url else { return false }
+        switch classify(url) {
+        case .minimalHome, .minimalThread, .minimalBrowse, .overlayOnX, .standardX, .authOrChallenge:
+            return true
+        case .external, .blocked:
+            return false
+        }
+    }
+
+    /// Sites people share X posts through for nicer chat previews; their paths are X's own.
+    private static let mirrorHostDomains = ["fxtwitter.com", "vxtwitter.com", "fixupx.com", "fixvx.com"]
+
+    /// The X page `url` points to, over https: an X page (http upgraded), or a preview mirror's link
+    /// (`fxtwitter.com/…`, `fixupx.com/…`) moved back to x.com. Nil for anything else.
+    public static func xPage(for url: URL) -> URL? {
+        guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
+              url.user == nil, url.password == nil,
+              let host = normalizedHost(for: url),
+              var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        components.scheme = "https"
+        components.port = nil
+        if mirrorHostDomains.contains(where: { matchesDomain(host, domain: $0, allowSubdomains: true) }) {
+            components.host = "x.com"
+            components.query = nil
+            components.fragment = nil
+        }
+        guard let secure = components.url, isXPage(secure) else { return nil }
+        return secure
+    }
+
+    /// The first X link in pasted text: a copied link, or a message with one in it. Links to other
+    /// sites are skipped; nil when there is no X link.
+    public static func pastedLink(in text: String) -> XPastedLink? {
+        let sample = String(text.prefix(10_000))
+        guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else {
+            return nil
+        }
+        let range = NSRange(sample.startIndex..., in: sample)
+        for match in detector.matches(in: sample, options: [], range: range) {
+            guard let url = match.url else { continue }
+            if let page = xPage(for: url) {
+                return .page(page)
+            }
+            if url.user == nil, url.password == nil,
+               var components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+               ["http", "https"].contains(components.scheme?.lowercased() ?? "") {
+                components.scheme = "https"
+                components.port = nil
+                if let secure = components.url, isOutboundShortener(secure) {
+                    return .shortLink(secure)
+                }
+            }
+        }
+        return nil
     }
 
     /// Decides how to handle a `window.open` / `target="_blank"` request from `WKUIDelegate`.
