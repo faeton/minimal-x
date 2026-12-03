@@ -22,7 +22,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let controller = MainWindowController(
             preferences: preferences,
             launchForcedFullX: optionHeldAtLaunch,
-            initialURL: mainSnapshot?.restorableURL,
+            columnURLs: mainSnapshot?.restorableColumnURLs ?? [],
+            columnTabs: mainSnapshot?.restorableColumnTabs,
             restoredFrame: mainSnapshot.map { NSRectFromString($0.frame) },
             isSecondary: false
         )
@@ -50,7 +51,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for snapshot in savedWindows.dropFirst() {
             presentSecondaryWindow(
                 existingEngine: nil,
-                initialURL: snapshot.restorableURL,
+                columnURLs: snapshot.restorableColumnURLs,
+                columnTabs: snapshot.restorableColumnTabs,
                 cascadeFrom: controller,
                 restoredFrame: NSRectFromString(snapshot.frame),
                 makeKey: false
@@ -92,14 +94,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         controller.onOpenChildEngine = { [weak self] childEngine, _, parent in
             self?.presentSecondaryWindow(
                 existingEngine: childEngine,
-                initialURL: nil,
+                columnURLs: [],
                 cascadeFrom: parent
             )
         }
         controller.onOpenURLInNewWindow = { [weak self] url, parent in
             self?.presentSecondaryWindow(
                 existingEngine: nil,
-                initialURL: url,
+                columnURLs: [url],
                 cascadeFrom: parent
             )
         }
@@ -107,7 +109,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func presentSecondaryWindow(
         existingEngine: MinimalXWebEngine?,
-        initialURL: URL?,
+        columnURLs: [URL],
+        columnTabs: [MinimalXColumnTabs]? = nil,
         cascadeFrom parent: MainWindowController,
         restoredFrame: NSRect? = nil,
         makeKey: Bool = true
@@ -116,7 +119,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             preferences: preferences,
             launchForcedFullX: parent.isLaunchForcedFullX,
             existingEngine: existingEngine,
-            initialURL: initialURL,
+            columnURLs: columnURLs,
+            columnTabs: columnTabs,
             cascadeFrom: parent.window,
             restoredFrame: restoredFrame,
             isSecondary: true

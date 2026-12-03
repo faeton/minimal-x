@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_NAME="Minimal X"
 EXECUTABLE_NAME="MinimalX"
 BUNDLE_ID="local.minimalx.app"
-VERSION="1.3.0"
+VERSION="1.4.0"
 BUILD_NUMBER="5"
 
 DIST_DIR="${ROOT_DIR}/dist"

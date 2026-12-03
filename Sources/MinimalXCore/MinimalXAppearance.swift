@@ -39,8 +39,9 @@ public enum MinimalXAppearance: String, CaseIterable, Sendable, Equatable {
     }
 }
 
-/// Manages X's `night_mode` display cookie (`0` = Light, `2` = Lights Out dark) without
-/// overriding an existing user choice inside X on ordinary launches.
+/// Manages X's `night_mode` display cookie (`0` = Light, `1` = Dim, `2` = Lights Out).
+/// Pages load with the cookie matching Minimal X's Appearance setting, so the page and the
+/// native toolbar agree; X's two dark themes (Dim and Lights Out) both count as dark.
 @MainActor
 public enum XThemeCookieManager {
     public static let cookieName = "night_mode"
@@ -85,6 +86,40 @@ public enum XThemeCookieManager {
         }
         guard let cookie = makeNightModeCookie(value: lightsOutValue) else {
             return false
+        }
+        await store.setCookie(cookie)
+        return true
+    }
+
+    /// The `night_mode` value to write so X matches the resolved appearance, or nil when the
+    /// existing values already match. Dark accepts Dim or Lights Out; light accepts Light or no
+    /// cookie (X's default is light).
+    public static func alignedNightModeValue(existing: [String], resolvedDark: Bool) -> String? {
+        if resolvedDark {
+            let darkValues: Set<String> = ["1", lightsOutValue]
+            return !existing.isEmpty && existing.allSatisfy(darkValues.contains) ? nil : lightsOutValue
+        }
+        return existing.allSatisfy { $0 == lightValue } ? nil : lightValue
+    }
+
+    /// Makes X's `night_mode` cookie match the resolved appearance before a page loads.
+    /// Replaces a mismatched cookie (including a stray host-only `x.com` copy); returns true when it wrote.
+    @discardableResult
+    public static func alignNightModeCookie(
+        in store: WKHTTPCookieStore,
+        resolvedDark: Bool
+    ) async -> Bool {
+        let existing = await store.allCookies().filter { cookie in
+            guard cookie.name == cookieName else { return false }
+            let domain = cookie.domain.lowercased()
+            return domain == "x.com" || domain == ".x.com" || domain.hasSuffix(".x.com")
+        }
+        guard let value = alignedNightModeValue(existing: existing.map(\.value), resolvedDark: resolvedDark),
+              let cookie = makeNightModeCookie(value: value) else {
+            return false
+        }
+        for stale in existing {
+            await store.deleteCookie(stale)
         }
         await store.setCookie(cookie)
         return true

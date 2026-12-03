@@ -102,6 +102,7 @@ public final class MinimalXWebEngine: NSObject {
     /// Called when WebKit opens a child in-app window (`window.open`, `target="_blank"`, or "Open Link in New Window").
     public var onCreateChildWindow: ((MinimalXWebEngine, WKWindowFeatures) -> Void)?
     /// Called when the user Command-clicks an internal X link to open it in a new identical window.
+    /// Opens an X page "in a new window" (Cmd-click, Open Link in New Window, `target=_blank`); the app shows it as a new column.
     public var onOpenURLInNewWindow: ((URL) -> Void)?
     /// Called when `window.close()` requests closing this engine's window.
     public var onCloseRequested: (() -> Void)?
@@ -386,18 +387,18 @@ public final class MinimalXWebEngine: NSObject {
         webView.load(URLRequest(url: url))
     }
 
-    /// Seeds X's `night_mode=2` cookie only when absent and dark mode is active, then loads `/home`.
+    /// Makes X's `night_mode` cookie match the app's appearance, then loads `/home`.
     public func loadHomeEnsuringThemeCookie(resolvedDark: Bool) async {
-        _ = await XThemeCookieManager.seedNightModeCookieIfMissing(
+        _ = await XThemeCookieManager.alignNightModeCookie(
             in: websiteDataStore.httpCookieStore,
             resolvedDark: resolvedDark
         )
         loadHome()
     }
 
-    /// Seeds X's `night_mode=2` cookie only when absent and dark mode is active, then loads `url`.
+    /// Makes X's `night_mode` cookie match the app's appearance, then loads `url`.
     public func loadURLEnsuringThemeCookie(_ url: URL, resolvedDark: Bool) async {
-        _ = await XThemeCookieManager.seedNightModeCookieIfMissing(
+        _ = await XThemeCookieManager.alignNightModeCookie(
             in: websiteDataStore.httpCookieStore,
             resolvedDark: resolvedDark
         )
@@ -440,14 +441,24 @@ public final class MinimalXWebEngine: NSObject {
     /// Opens X notifications through X's own in-page router when its link exists (instant, no full reload),
     /// falling back to a full load.
     public func openNotifications() async {
+        await openInApp(XURLPolicy.notificationsURL, name: "Notifications")
+    }
+
+    /// Opens X's search page (`/explore`) the same way: in-page router first, full load as fallback.
+    public func openSearch() async {
+        await openInApp(XURLPolicy.searchURL, name: "Search")
+    }
+
+    private func openInApp(_ url: URL, name: String) async {
+        let path = url.path
         let switched = try? await webView.evaluateJavaScript(
-            "globalThis.__minimalXBridge && globalThis.__minimalXBridge.navigateInApp ? globalThis.__minimalXBridge.navigateInApp('/notifications') : false",
+            "globalThis.__minimalXBridge && globalThis.__minimalXBridge.navigateInApp ? globalThis.__minimalXBridge.navigateInApp('\(path)') : false",
             in: nil,
             contentWorld: .defaultClient
         ) as? Bool
-        Self.logger.notice("Notifications opened via \(switched == true ? "in-app router" : "full load", privacy: .public)")
+        Self.logger.notice("\(name, privacy: .public) opened via \(switched == true ? "in-app router" : "full load", privacy: .public)")
         if switched != true {
-            loadURL(XURLPolicy.notificationsURL)
+            loadURL(url)
         }
     }
 
@@ -638,6 +649,12 @@ public final class MinimalXWebEngine: NSObject {
                     guard let self else { return }
                     self.estimatedProgress = self.webView.estimatedProgress
                     self.onStateChange?()
+                }
+            },
+            // X writes its unread count into the title ("(3) Home / X"); the toolbar badge follows it.
+            webView.observe(\.title, options: [.new]) { [weak self] _, _ in
+                Task { @MainActor [weak self] in
+                    self?.onStateChange?()
                 }
             },
             webView.observe(\.themeColor, options: [.initial, .new]) { [weak self] _, _ in
@@ -1196,7 +1213,12 @@ extension MinimalXWebEngine: WKUIDelegate {
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
         switch XURLPolicy.decidePopup(destinationURL: navigationAction.request.url) {
-        case .createPopupWindow:
+        case .openInNewColumn(let url) where onOpenURLInNewWindow != nil:
+            // The host opens ordinary X pages as a new column; no popup web view is created.
+            onOpenURLInNewWindow?(url)
+            return nil
+
+        case .createPopupWindow, .openInNewColumn:
             if let onCreateChildWindow {
                 let startCovered = XURLPolicy.isMinimalModeEligible(url: navigationAction.request.url) && isMinimalModeEnabled
                 let childEngine = makeChildEngine(

@@ -3,42 +3,31 @@ import MinimalXCore
 import OSLog
 import WebKit
 
-/// Main native macOS window controller hosting the transparent titlebar, quiet icon-only toolbar,
-/// progress hairline, native pull-to-refresh ring, banner bar, and persistent `MinimalXWebEngine`.
+/// A Minimal X window: one or more 500pt X columns side by side under a transparent title bar.
+///
+/// Each column (`ColumnController`) owns its toolbar, banner, and web engine. The window shows as many
+/// columns as fit on its screen (`visible × 500pt` wide); up to five columns scroll sideways inside it,
+/// snapping to column edges. It routes menu commands to the column the user last used and saves every
+/// column's page for the next launch.
 @MainActor
-final class MainWindowController: NSWindowController, NSToolbarDelegate, NSWindowDelegate {
+final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuItemValidation, ColumnHost {
     private static let logger = Logger(subsystem: "local.minimalx.app", category: "App")
-    private static let toolbarIdentifier = NSToolbar.Identifier("MinimalXMainToolbarV3")
-    private static let lockedWidth: CGFloat = 500
     private static let minHeight: CGFloat = 540
-
-    private enum ToolbarItemID {
-        static let home = NSToolbarItem.Identifier("minimalx.home")
-        static let modeToggle = NSToolbarItem.Identifier("minimalx.modeToggle")
-        static let composerToggle = NSToolbarItem.Identifier("minimalx.composerToggle")
-        static let notifications = NSToolbarItem.Identifier("minimalx.notifications")
-        static let newWindow = NSToolbarItem.Identifier("minimalx.newWindow")
-        static let actionsMenu = NSToolbarItem.Identifier("minimalx.actionsMenu")
-    }
+    /// Empty compact toolbar: makes the title bar 40pt tall so the traffic lights line up with column bars.
+    private static let titlebarToolbarIdentifier = NSToolbar.Identifier("MinimalXColumnsTitlebar")
 
     private let preferences: MinimalXPreferences
     private let launchForcedFullX: Bool
     private let isSecondaryWindow: Bool
-    private let initialURLToLoad: URL?
-    private let bannerView = MinimalXBannerView()
-    private let webContainer = NSView()
-    private let progressHairlineView = ProgressHairlineView()
-    private let pullIndicatorView = PullToRefreshIndicatorView()
-    private let errorPlaceholder = NSTextField(wrappingLabelWithString: "")
-
-    private var engine: MinimalXWebEngine?
+    private let columnsStack = NSStackView()
+    private let scrollView = NSScrollView()
+    private let documentView = ColumnsDocumentView()
+    private var snapWorkItem: DispatchWorkItem?
+    private var scrollObserver: NSObjectProtocol?
+    private var columns: [ColumnController] = []
+    private var lastActiveIndex = 0
     private var appearanceObservation: NSKeyValueObservation?
-    private var modeToggleButton: NSButton?
-    private var composerToggleButton: NSButton?
-    private var hideComposerMenuItem: NSMenuItem?
-    private var inspectorMenuItem: NSMenuItem?
-    private var appearanceMenuItems: [MinimalXAppearance: NSMenuItem] = [:]
-    private var lastLoggedNavigationSignature: String = ""
+    private var mouseDownMonitor: Any?
     private var onWindowClosed: ((MainWindowController) -> Void)?
 
     var onMenuStateNeedsUpdate: (() -> Void)?
@@ -48,33 +37,36 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSWindo
     var isLaunchForcedFullX: Bool { launchForcedFullX }
 
     var isMinimalModeEnabled: Bool {
-        engine?.isMinimalModeEnabled ?? (!launchForcedFullX && preferences.minimalModeEnabled)
+        activeColumn?.isMinimalModeEnabled ?? (!launchForcedFullX && preferences.minimalModeEnabled)
     }
 
     var isHideInlineComposerEnabled: Bool {
-        engine?.hideInlineComposer ?? preferences.hideInlineComposer
+        activeColumn?.isHideInlineComposerEnabled ?? preferences.hideInlineComposer
     }
 
     var isWebInspectorEnabled: Bool {
-        engine?.webView.isInspectable ?? preferences.webInspectorEnabled
+        activeColumn?.isWebInspectorEnabled ?? preferences.webInspectorEnabled
     }
 
-    var currentAppearance: MinimalXAppearance {
-        preferences.appearance
-    }
+    var currentAppearance: MinimalXAppearance { preferences.appearance }
 
     var isResolvedDark: Bool {
         preferences.appearance.resolveIsDark(systemIsDark: MinimalXAppearance.systemPrefersDark())
     }
 
-    var canGoBack: Bool { engine?.canGoBack ?? false }
-    var canGoForward: Bool { engine?.canGoForward ?? false }
+    var canGoBack: Bool { activeColumn?.canGoBack ?? false }
+    var canGoForward: Bool { activeColumn?.canGoForward ?? false }
 
+    /// - Parameters:
+    ///   - existingEngine: A popup engine X opened with `window.open`; shown as the only column.
+    ///   - columnURLs: Pages for the columns, left to right. Empty means one column at home.
+    ///   - columnTabs: Saved tabs for the columns (relaunch); when given, they replace `columnURLs`.
     init(
         preferences: MinimalXPreferences,
         launchForcedFullX: Bool,
         existingEngine: MinimalXWebEngine? = nil,
-        initialURL: URL? = nil,
+        columnURLs: [URL] = [],
+        columnTabs: [MinimalXColumnTabs]? = nil,
         cascadeFrom parentWindow: NSWindow? = nil,
         restoredFrame: NSRect? = nil,
         isSecondary: Bool? = nil,
@@ -82,14 +74,20 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSWindo
     ) {
         self.preferences = preferences
         self.launchForcedFullX = launchForcedFullX
-        self.isSecondaryWindow = isSecondary ?? (existingEngine != nil || initialURL != nil || parentWindow != nil)
-        self.initialURLToLoad = initialURL
+        self.isSecondaryWindow = isSecondary ?? (existingEngine != nil || !columnURLs.isEmpty || parentWindow != nil)
         self.onWindowClosed = onClose
 
-        let initialHeight = max(Self.minHeight, parentWindow?.contentRect(forFrameRect: parentWindow?.frame ?? .zero).height ?? 900)
+        // The window shows as many restored columns as fit on its screen; the rest scroll sideways.
+        let targetScreen = restoredFrame.flatMap { frame in NSScreen.screens.first { $0.visibleFrame.intersects(frame) } } ?? NSScreen.main
+        let fitCount = MinimalXColumnLayout.columnsFitting(visibleWidth: targetScreen?.visibleFrame.width ?? MinimalXColumnLayout.columnWidth)
+        let columnTabs = Array((columnTabs ?? columnURLs.map(MinimalXColumnTabs.init(page:)))
+            .prefix(MinimalXColumnLayout.maxColumnsPerWindow))
+        let columnCount = existingEngine != nil ? 1 : max(1, columnTabs.count)
+        let width = MinimalXColumnLayout.windowWidth(columns: MinimalXColumnLayout.visibleColumns(count: columnCount, fitting: fitCount))
+        let initialHeight = max(Self.minHeight, parentWindow?.frame.height ?? 900)
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: Self.lockedWidth, height: initialHeight),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            contentRect: NSRect(x: 0, y: 0, width: width, height: initialHeight),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
@@ -97,73 +95,69 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSWindo
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.titlebarSeparatorStyle = .none
+        window.toolbar = NSToolbar(identifier: Self.titlebarToolbarIdentifier)
         window.toolbarStyle = .unifiedCompact
-        window.minSize = NSSize(width: Self.lockedWidth, height: Self.minHeight)
-        window.maxSize = NSSize(width: Self.lockedWidth, height: CGFloat.greatestFiniteMagnitude)
-        window.contentMinSize = NSSize(width: Self.lockedWidth, height: Self.minHeight)
-        window.contentMaxSize = NSSize(width: Self.lockedWidth, height: CGFloat.greatestFiniteMagnitude)
         window.collectionBehavior.insert(.fullScreenNone)
         window.isReleasedWhenClosed = false
         window.center()
 
         super.init(window: window)
         window.delegate = self
-
-        setupToolbar(for: window)
         setupContentLayout(in: window)
-        if isSecondaryWindow {
-            if let parentWindow {
-                let parentFrame = parentWindow.frame
-                let targetHeight = max(Self.minHeight, parentFrame.size.height)
-                var origin = NSPoint(x: parentFrame.origin.x + 28, y: parentFrame.origin.y - 28)
-                if let visible = parentWindow.screen?.visibleFrame ?? NSScreen.main?.visibleFrame {
-                    if origin.x + Self.lockedWidth > visible.maxX {
-                        origin.x = max(visible.minX, parentFrame.origin.x - 28)
-                    }
-                    if origin.y < visible.minY {
-                        origin.y = visible.minY
-                    }
-                }
-                window.setFrame(
-                    NSRect(x: origin.x, y: origin.y, width: Self.lockedWidth, height: targetHeight),
-                    display: false
-                )
-            }
-        } else {
-            window.setFrameAutosaveName("MinimalXMainWindow")
-            // Enforce locked minimal width even if an earlier version saved a different frame.
-            let savedFrame = window.frame
-            if savedFrame.size.width != Self.lockedWidth {
-                let clamped = NSRect(
-                    x: savedFrame.origin.x,
-                    y: savedFrame.origin.y,
-                    width: Self.lockedWidth,
-                    height: max(Self.minHeight, savedFrame.size.height)
-                )
-                window.setFrame(clamped, display: false)
-            }
-        }
-        if let restoredFrame = Self.validatedRestoredFrame(restoredFrame) {
-            window.setFrame(restoredFrame, display: false)
-        }
-        setupAppearanceObserver(for: window)
-        wireBannerActions()
+
+        // Build columns before sizing so the size limits match the column count.
         if let existingEngine {
-            attachEngine(existingEngine)
+            appendColumn(ColumnController(preferences: preferences, launchForcedFullX: launchForcedFullX, host: self, existingEngine: existingEngine))
         } else {
-            startEngine()
+            if columnTabs.isEmpty {
+                let start: ColumnStartPage = isSecondaryWindow ? .plain(XURLPolicy.homeURL) : .mainWindowFirst(nil)
+                appendColumn(ColumnController(preferences: preferences, launchForcedFullX: launchForcedFullX, host: self, startPage: start))
+            } else {
+                for (index, tabs) in columnTabs.enumerated() {
+                    // The tab on screen loads now; the column's other saved tabs open when chosen.
+                    let url = tabs.restorablePages[tabs.activeTab] ?? tabs.activeTab.rootURL
+                    let start: ColumnStartPage = isSecondaryWindow ? .plain(url) : (index == 0 ? .mainWindowFirst(url) : .themed(url))
+                    appendColumn(ColumnController(preferences: preferences, launchForcedFullX: launchForcedFullX, host: self, startPage: start, tabs: tabs))
+                }
+            }
         }
+        updateSizeLimits()
+
+        if isSecondaryWindow, let parentWindow, restoredFrame == nil {
+            let parentFrame = parentWindow.frame
+            var origin = NSPoint(x: parentFrame.origin.x + 28, y: parentFrame.origin.y - 28)
+            if let visible = parentWindow.screen?.visibleFrame ?? NSScreen.main?.visibleFrame {
+                if origin.x + width > visible.maxX {
+                    origin.x = max(visible.minX, parentFrame.origin.x - 28)
+                }
+                origin.y = max(origin.y, visible.minY)
+            }
+            window.setFrame(NSRect(x: origin.x, y: origin.y, width: width, height: max(Self.minHeight, parentFrame.height)), display: false)
+        } else if !isSecondaryWindow {
+            window.setFrameAutosaveName("MinimalXMainWindow")
+            // The autosaved frame may hold a different column count; the width always follows the columns.
+            let saved = window.frame
+            window.setFrame(NSRect(x: saved.origin.x, y: saved.origin.y, width: width, height: max(Self.minHeight, saved.height)), display: false)
+        }
+        if let restored = Self.validatedRestoredFrame(restoredFrame, width: width) {
+            window.setFrame(restored, display: false)
+        }
+
+        refreshColumnChrome()
+        setupAppearanceObserver(for: window)
+        installMouseDownMonitor()
+        observeColumnScrolling()
     }
 
-    /// Accepts a saved frame only when it still overlaps a connected screen; width stays locked.
-    private static func validatedRestoredFrame(_ frame: NSRect?) -> NSRect? {
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    /// Accepts a saved frame only when it still overlaps a connected screen; the width follows the columns.
+    private static func validatedRestoredFrame(_ frame: NSRect?, width: CGFloat) -> NSRect? {
         guard let frame, frame.width > 0, frame.height > 0 else { return nil }
-        let locked = NSRect(
-            x: frame.origin.x,
-            y: frame.origin.y,
-            width: lockedWidth,
-            height: max(minHeight, frame.height)
-        )
+        let locked = NSRect(x: frame.origin.x, y: frame.origin.y, width: width, height: max(minHeight, frame.height))
         // Require a usable visible area (not a sliver) so a window saved on a detached display is not lost.
         let onScreen = NSScreen.screens.contains { screen in
             let visible = screen.visibleFrame.intersection(locked)
@@ -172,381 +166,423 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSWindo
         return onScreen ? locked : nil
     }
 
-    /// Snapshot of this window for relaunch, or nil when it is not open on screen.
+    /// Snapshot of this window and its columns for relaunch, or nil when it is not open on screen.
     func windowSnapshot() -> MinimalXWindowSnapshot? {
         guard let window, window.isVisible || window.isMiniaturized else { return nil }
-        let url = engine?.currentURL ?? initialURLToLoad ?? XURLPolicy.homeURL
-        return MinimalXWindowSnapshot(
-            url: url.absoluteString,
-            frame: NSStringFromRect(window.frame)
-        )
+        return MinimalXWindowSnapshot(columnTabs: columns.map(\.tabsSnapshot), frame: NSStringFromRect(window.frame))
     }
 
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) is not supported")
+    // MARK: - Columns
+
+    private var activeColumn: ColumnController? {
+        if let responder = window?.firstResponder as? NSView,
+           let column = columns.first(where: { responder.isDescendant(of: $0.view) }) {
+            return column
+        }
+        return columns.indices.contains(lastActiveIndex) ? columns[lastActiveIndex] : columns.first
+    }
+
+    /// Columns that fit side by side on the window's screen.
+    private var columnsFittingScreen: Int {
+        let visibleWidth = window?.screen?.visibleFrame.width ?? NSScreen.main?.visibleFrame.width ?? MinimalXColumnLayout.columnWidth
+        return MinimalXColumnLayout.columnsFitting(visibleWidth: visibleWidth)
+    }
+
+    /// Columns shown at once; the window is exactly this many columns wide.
+    private var visibleColumnCount: Int {
+        MinimalXColumnLayout.visibleColumns(count: columns.count, fitting: columnsFittingScreen)
+    }
+
+    private var scrollOffset: CGFloat { scrollView.contentView.bounds.origin.x }
+
+    var hostWindow: NSWindow? { window }
+    var columnCount: Int { columns.count }
+    var canAddColumn: Bool { columns.count < MinimalXColumnLayout.maxColumnsPerWindow }
+    var appearanceSetting: MinimalXAppearance { preferences.appearance }
+
+    private func appendColumn(_ column: ColumnController) {
+        columns.append(column)
+        columnsStack.addArrangedSubview(column.view)
+        column.view.heightAnchor.constraint(equalTo: columnsStack.heightAnchor).isActive = true
+    }
+
+    /// Adds a copy of `source`'s page beside it.
+    private func insertCopy(of source: ColumnController, left: Bool) {
+        insertColumn(beside: source, left: left, page: XPageSection.pageForCopy(of: source.pageForCopy))
+    }
+
+    /// Adds a column showing `page` beside `source`. While columns fit on screen the window widens by
+    /// one column; beyond that the window keeps its width and the new column scrolls into view.
+    /// Blocked (beep) when the window already holds the maximum number of columns.
+    private func insertColumn(beside source: ColumnController, left: Bool, page: URL) {
+        guard canAddColumn, let window, let sourceIndex = columns.firstIndex(where: { $0 === source }) else {
+            NSSound.beep()
+            Self.logger.notice("Column add blocked; columns=\(self.columns.count)")
+            return
+        }
+        let index = MinimalXColumnLayout.insertionIndex(copying: sourceIndex, left: left)
+        let column = ColumnController(preferences: preferences, launchForcedFullX: launchForcedFullX, host: self, startPage: .plain(page))
+        let visibleBefore = visibleColumnCount
+        let offsetBefore = scrollOffset
+        let firstShownBefore = MinimalXColumnLayout.leadingColumnIndex(offset: offsetBefore, count: columns.count)
+
+        columns.insert(column, at: index)
+        columnsStack.insertArrangedSubview(column.view, at: index)
+        column.view.heightAnchor.constraint(equalTo: columnsStack.heightAnchor).isActive = true
+        updateSizeLimits()
+        if visibleColumnCount > visibleBefore {
+            let screenFrame = window.screen?.visibleFrame ?? .zero
+            window.setFrame(MinimalXColumnLayout.frameAfterInsert(window.frame, left: left, visible: screenFrame), display: true)
+        }
+        window.contentView?.layoutSubtreeIfNeeded()
+        // Keep the columns that were on screen in place (an insert at or before the first shown column
+        // pushes them one column right), then bring the new one fully into view.
+        let pushedRight = visibleColumnCount == visibleBefore && index <= firstShownBefore && offsetBefore > 0
+        let keepOffset = pushedRight ? offsetBefore + MinimalXColumnLayout.columnWidth : offsetBefore
+        scrollColumns(to: keepOffset, animated: false)
+        scrollColumns(
+            to: MinimalXColumnLayout.revealOffset(index: index, currentOffset: keepOffset, count: columns.count, visible: visibleColumnCount),
+            animated: true
+        )
+        lastActiveIndex = index
+        column.makeWebViewFirstResponder()
+        refreshColumnChrome()
+        syncAppearance()
+        Self.logger.notice("Column added at index \(index) (left=\(left)); columns=\(self.columns.count) visible=\(self.visibleColumnCount)")
+        onMenuStateNeedsUpdate?()
+    }
+
+    /// Removes one column (never the last) and narrows the window, keeping the others in place.
+    private func removeColumn(_ column: ColumnController) {
+        guard columns.count > 1, let window, let index = columns.firstIndex(where: { $0 === column }) else { return }
+        let visibleBefore = visibleColumnCount
+        // Columns only narrow the window when none were scrolled out of view, so `index` is on screen.
+        let frame = MinimalXColumnLayout.frameAfterRemoving(window.frame, index: index, count: columns.count)
+        column.tearDown()
+        columnsStack.removeArrangedSubview(column.view)
+        column.view.removeFromSuperview()
+        columns.remove(at: index)
+        lastActiveIndex = MinimalXColumnLayout.focusAfterClosing(index, remaining: columns.count)
+        updateSizeLimits()
+        if visibleColumnCount < visibleBefore {
+            window.setFrame(frame, display: true)
+        }
+        window.contentView?.layoutSubtreeIfNeeded()
+        scrollColumns(to: MinimalXColumnLayout.snappedOffset(scrollOffset, count: columns.count, visible: visibleColumnCount), animated: false)
+        refreshColumnChrome()
+        columns[lastActiveIndex].makeWebViewFirstResponder()
+        Self.logger.notice("Column closed at index \(index); columns=\(self.columns.count)")
+        onMenuStateNeedsUpdate?()
+    }
+
+    private func updateSizeLimits() {
+        guard let window else { return }
+        let width = MinimalXColumnLayout.windowWidth(columns: visibleColumnCount)
+        window.minSize = NSSize(width: width, height: Self.minHeight)
+        window.maxSize = NSSize(width: width, height: CGFloat.greatestFiniteMagnitude)
+        window.contentMinSize = NSSize(width: width, height: Self.minHeight)
+        window.contentMaxSize = NSSize(width: width, height: CGFloat.greatestFiniteMagnitude)
+    }
+
+    private func refreshColumnChrome() {
+        guard let window else { return }
+        let titlebarHeight = window.frame.height - window.contentLayoutRect.height
+        let barHeight = titlebarHeight > 20 ? titlebarHeight : 40
+        let canAdd = canAddColumn
+        let leading = MinimalXColumnLayout.leadingColumnIndex(offset: scrollOffset, count: columns.count)
+        for (index, column) in columns.enumerated() {
+            column.updateChrome(isLeading: index == leading, columnCount: columns.count, canAddColumn: canAdd, barHeight: barHeight)
+        }
+    }
+
+    // MARK: - Sideways Scrolling
+
+    private func scrollColumns(to offset: CGFloat, animated: Bool) {
+        let clip = scrollView.contentView
+        let target = NSPoint(x: offset, y: clip.bounds.origin.y)
+        guard clip.bounds.origin.x != offset else { return }
+        if animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.22
+                clip.animator().setBoundsOrigin(target)
+            } completionHandler: { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.scrollView.reflectScrolledClipView(self.scrollView.contentView)
+                    self.refreshColumnChrome()
+                }
+            }
+        } else {
+            clip.setBoundsOrigin(target)
+            scrollView.reflectScrolledClipView(clip)
+            refreshColumnChrome()
+        }
+    }
+
+    /// Keeps the traffic-light room on whichever column is at the window's left edge, and settles
+    /// on a column edge shortly after any sideways scroll stops.
+    private func observeColumnScrolling() {
+        scrollView.contentView.postsBoundsChangedNotifications = true
+        scrollObserver = NotificationCenter.default.addObserver(
+            forName: NSView.boundsDidChangeNotification,
+            object: scrollView.contentView,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.refreshColumnChrome()
+                self.snapWorkItem?.cancel()
+                let work = DispatchWorkItem { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        let snapped = MinimalXColumnLayout.snappedOffset(self.scrollOffset, count: self.columns.count, visible: self.visibleColumnCount)
+                        self.scrollColumns(to: snapped, animated: true)
+                    }
+                }
+                self.snapWorkItem = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+            }
+        }
+    }
+
+    /// Clicking anywhere in a column makes it the target of menu commands.
+    private func installMouseDownMonitor() {
+        mouseDownMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+            if let self, let window = self.window, event.window === window, !self.columns.isEmpty {
+                let x = self.documentView.convert(event.locationInWindow, from: nil).x
+                let index = MinimalXColumnLayout.columnIndex(atX: x, count: self.columns.count)
+                let column = self.columns[index]
+                let changed = index != self.lastActiveIndex
+                self.lastActiveIndex = index
+                // A click on a column's toolbar does not move keyboard focus by itself; move it here
+                // so menu shortcuts follow the column the user last clicked.
+                if let responder = window.firstResponder as? NSView, !responder.isDescendant(of: column.view) {
+                    window.makeFirstResponder(column.view)
+                }
+                if changed {
+                    DispatchQueue.main.async { [weak self] in self?.onMenuStateNeedsUpdate?() }
+                }
+            }
+            return event
+        }
+    }
+
+    private func removeMouseDownMonitor() {
+        if let mouseDownMonitor {
+            NSEvent.removeMonitor(mouseDownMonitor)
+        }
+        mouseDownMonitor = nil
+    }
+
+    // MARK: - ColumnHost
+
+    func columnRequestsCopy(_ column: ColumnController, left: Bool) {
+        insertCopy(of: column, left: left)
+    }
+
+    func columnRequestsClose(_ column: ColumnController) {
+        removeColumn(column)
+    }
+
+    func columnPageRequestedClose(_ column: ColumnController) {
+        if columns.count > 1 {
+            removeColumn(column)
+        } else if isSecondaryWindow {
+            window?.close()
+        }
+    }
+
+    func columnDidBecomeActive(_ column: ColumnController) {
+        if let index = columns.firstIndex(where: { $0 === column }) {
+            lastActiveIndex = index
+        }
+        column.makeWebViewFirstResponder()
+        onMenuStateNeedsUpdate?()
+    }
+
+    func columnStateDidChange(_ column: ColumnController) {
+        if column === activeColumn {
+            onMenuStateNeedsUpdate?()
+        }
+    }
+
+    func columnThemeDidChange(_ column: ColumnController) {
+        syncAppearance()
+    }
+
+    func column(_ column: ColumnController, openChildEngine engine: MinimalXWebEngine, features: WKWindowFeatures) {
+        onOpenChildEngine?(engine, features, self)
+    }
+
+    /// Cmd-click, Open Link in New Window, and `target=_blank` X links open as a new column to the
+    /// right of the column they came from (blocked at the column limit).
+    func column(_ column: ColumnController, openURLInNewWindow url: URL) {
+        insertColumn(beside: column, left: false, page: url)
+    }
+
+    func columnRequestsAppearance(_ appearance: MinimalXAppearance) {
+        setAppearance(appearance)
     }
 
     // MARK: - NSWindowDelegate
 
     func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
-        NSSize(width: Self.lockedWidth, height: max(Self.minHeight, frameSize.height))
+        NSSize(width: MinimalXColumnLayout.windowWidth(columns: visibleColumnCount), height: max(Self.minHeight, frameSize.height))
     }
 
     func windowWillUseStandardFrame(_ window: NSWindow, defaultFrame newFrame: NSRect) -> NSRect {
         NSRect(
             x: window.frame.origin.x,
             y: newFrame.origin.y,
-            width: Self.lockedWidth,
+            width: MinimalXColumnLayout.windowWidth(columns: visibleColumnCount),
             height: max(Self.minHeight, newFrame.size.height)
         )
     }
 
+    /// ⌘W closes the focused column while more than one is open; the red close button closes the window.
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if columns.count > 1, NSApp.currentEvent?.type == .keyDown, let column = activeColumn {
+            removeColumn(column)
+            return false
+        }
+        return true
+    }
+
+    /// A different screen can fit more or fewer columns: resize to match and stay on that screen.
+    func windowDidChangeScreen(_ notification: Notification) {
+        guard let window else { return }
+        updateSizeLimits()
+        let width = MinimalXColumnLayout.windowWidth(columns: visibleColumnCount)
+        if window.frame.width != width {
+            var frame = window.frame
+            frame.size.width = width
+            if let visible = window.screen?.visibleFrame {
+                frame.origin.x = min(max(frame.origin.x, visible.minX), visible.maxX - width)
+            }
+            window.setFrame(frame, display: true)
+        }
+        window.contentView?.layoutSubtreeIfNeeded()
+        scrollColumns(to: MinimalXColumnLayout.snappedOffset(scrollOffset, count: columns.count, visible: visibleColumnCount), animated: false)
+        refreshColumnChrome()
+    }
+
     func windowWillClose(_ notification: Notification) {
         if isSecondaryWindow {
-            engine?.tearDown()
-            engine = nil
+            removeMouseDownMonitor()
+            snapWorkItem?.cancel()
+            if let scrollObserver {
+                NotificationCenter.default.removeObserver(scrollObserver)
+            }
+            scrollObserver = nil
+            columns.forEach { $0.tearDown() }
             let callback = onWindowClosed
             onWindowClosed = nil
             callback?(self)
             return
         }
-        Task { [weak self] in
-            await self?.engine?.pauseAllMedia()
-        }
-    }
-
-    // MARK: - Public Commands (Toolbar + Menu Bar)
-
-    @objc func navigateHome(_ sender: Any?) {
-        engine?.smartHome()
-    }
-
-    @objc func openNotifications(_ sender: Any?) {
-        Task { [weak self] in
-            await self?.engine?.openNotifications()
-        }
-    }
-
-    /// Opens an identical window showing the current page, offset near this one.
-    @objc func openDuplicateWindow(_ sender: Any?) {
-        onOpenURLInNewWindow?(XURLPolicy.duplicableURL(engine?.currentURL), self)
-    }
-
-    @objc func navigateBack(_ sender: Any?) {
-        engine?.goBack()
-    }
-
-    @objc func navigateForward(_ sender: Any?) {
-        engine?.goForward()
-    }
-
-    @objc func reloadPage(_ sender: Any?) {
-        engine?.refreshFeed()
-    }
-
-    @objc func toggleMinimalMode(_ sender: Any?) {
-        let next = !isMinimalModeEnabled
-        preferences.minimalModeEnabled = next
-        engine?.setMinimalModeEnabled(next)
-        syncControls()
-    }
-
-    @objc func toggleHideInlineComposer(_ sender: Any?) {
-        let next = !isHideInlineComposerEnabled
-        preferences.hideInlineComposer = next
-        engine?.setHideInlineComposer(next)
-        syncControls()
-    }
-
-    @objc func toggleWebInspector(_ sender: Any?) {
-        let next = !isWebInspectorEnabled
-        preferences.webInspectorEnabled = next
-        engine?.webView.isInspectable = next
-        syncControls()
-    }
-
-    @objc func selectDarkAppearance(_ sender: Any?) {
-        setAppearance(.dark)
-    }
-
-    @objc func selectLightAppearance(_ sender: Any?) {
-        setAppearance(.light)
-    }
-
-    @objc func selectSystemAppearance(_ sender: Any?) {
-        setAppearance(.system)
-    }
-
-    @objc func openCurrentPageInSafari(_ sender: Any?) {
-        let target = engine?.currentURL ?? XURLPolicy.homeURL
-        NSWorkspace.shared.open(target)
-    }
-
-    @objc func zoomIn(_ sender: Any?) {
-        guard let webView = engine?.webView else { return }
-        webView.pageZoom = min(2.0, webView.pageZoom + 0.1)
-    }
-
-    @objc func zoomOut(_ sender: Any?) {
-        guard let webView = engine?.webView else { return }
-        webView.pageZoom = max(0.7, webView.pageZoom - 0.1)
-    }
-
-    @objc func resetZoom(_ sender: Any?) {
-        engine?.webView.pageZoom = 1.0
-    }
-
-    @objc func requestClearLocalSession(_ sender: Any?) {
-        guard let window else { return }
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = "Clear Local Session?"
-        alert.informativeText = "This removes locally stored X cookies, cache, and website data on this Mac, then reloads the X sign-in page. It does not revoke sessions on other devices."
-        alert.addButton(withTitle: "Clear Local Session")
-        alert.addButton(withTitle: "Cancel")
-
-        alert.beginSheetModal(for: window) { [weak self] response in
-            guard response == .alertFirstButtonReturn else { return }
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                await self.engine?.clearLocalSession(
-                    reloadAfterClear: true,
-                    reseedDarkCookie: self.isResolvedDark
-                )
+        let open = columns
+        Task {
+            for column in open {
+                await column.pauseMedia()
             }
         }
+    }
+
+    // MARK: - Menu Commands (dispatched through the responder chain to the active column)
+
+    @objc func navigateHome(_ sender: Any?) { activeColumn?.navigateHome(sender) }
+    @objc func openNotifications(_ sender: Any?) { activeColumn?.openNotifications(sender) }
+    @objc func openSearch(_ sender: Any?) { activeColumn?.openSearch(sender) }
+    @objc func navigateBack(_ sender: Any?) { activeColumn?.navigateBack() }
+    @objc func navigateForward(_ sender: Any?) { activeColumn?.navigateForward() }
+    @objc func reloadPage(_ sender: Any?) { activeColumn?.reloadPage() }
+    @objc func toggleMinimalMode(_ sender: Any?) { activeColumn?.toggleMinimalMode(sender) }
+    @objc func toggleHideInlineComposer(_ sender: Any?) { activeColumn?.toggleHideInlineComposer(sender) }
+    @objc func toggleWebInspector(_ sender: Any?) { activeColumn?.toggleWebInspector(sender) }
+    @objc func openCurrentPageInSafari(_ sender: Any?) { activeColumn?.openCurrentPageInSafari(sender) }
+    @objc func zoomIn(_ sender: Any?) { activeColumn?.zoomIn() }
+    @objc func zoomOut(_ sender: Any?) { activeColumn?.zoomOut() }
+    @objc func resetZoom(_ sender: Any?) { activeColumn?.resetZoom() }
+    @objc func requestClearLocalSession(_ sender: Any?) { activeColumn?.requestClearLocalSession(sender) }
+    @objc func selectDarkAppearance(_ sender: Any?) { setAppearance(.dark) }
+    @objc func selectLightAppearance(_ sender: Any?) { setAppearance(.light) }
+    @objc func selectSystemAppearance(_ sender: Any?) { setAppearance(.system) }
+
+    /// Adds a copy of the focused column to its right (⌘T).
+    @objc func newColumn(_ sender: Any?) {
+        guard let column = activeColumn else { return }
+        insertCopy(of: column, left: false)
+    }
+
+    /// Opens a separate window showing the focused column's page, offset near this one (⌘N).
+    @objc func openDuplicateWindow(_ sender: Any?) {
+        onOpenURLInNewWindow?(XPageSection.pageForCopy(of: activeColumn?.currentURL), self)
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(newColumn(_:)) {
+            return canAddColumn
+        }
+        return true
     }
 
     func setAppearance(_ next: MinimalXAppearance) {
         preferences.appearance = next
         NSApp.appearance = next.nsAppearance()
         syncAppearance()
-        syncControls()
+        onMenuStateNeedsUpdate?()
         let resolvedDark = isResolvedDark
-        Task { [weak self] in
-            await self?.engine?.updateAppearanceCookieAndReload(resolvedDark: resolvedDark)
+        for column in columns {
+            Task { await column.applyAppearanceChange(resolvedDark: resolvedDark) }
         }
-    }
-
-    // MARK: - Engine Bootstrap
-
-    private func startEngine() {
-        let initialMinimal = !launchForcedFullX && preferences.minimalModeEnabled
-        let initialHideComposer = preferences.hideInlineComposer
-        let initialInspectable = preferences.webInspectorEnabled
-
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            do {
-                let options = MinimalXEngineOptions(
-                    initialMinimalModeEnabled: initialMinimal,
-                    initialHideInlineComposer: initialHideComposer,
-                    healthCheckDelaySeconds: 8.0,
-                    isInspectable: initialInspectable,
-                    presentPopupWindows: true,
-                    autoRestoreMinimalAfterLogin: !self.launchForcedFullX
-                )
-                let created = try await MinimalXWebEngine.make(
-                    frame: self.webContainer.bounds,
-                    websiteDataStore: .default(),
-                    options: options
-                )
-                self.attachEngine(created)
-                Self.logger.notice(
-                    "MinimalX engine started (minimal=\(initialMinimal), forcedFullX=\(self.launchForcedFullX), secondary=\(self.isSecondaryWindow), appearance=\(self.preferences.appearance.rawValue, privacy: .public), bundle=\(Bundle.main.bundleIdentifier ?? "none", privacy: .public), windowFrame=\(NSStringFromRect(self.window?.frame ?? .zero), privacy: .public))"
-                )
-                if let initialURL = self.initialURLToLoad, self.isSecondaryWindow {
-                    created.loadURL(initialURL)
-                } else if let initialURL = self.initialURLToLoad, initialURL != XURLPolicy.homeURL {
-                    // Main window restored from the previous run at a non-home page.
-                    await created.loadURLEnsuringThemeCookie(initialURL, resolvedDark: self.isResolvedDark)
-                } else if !self.preferences.didSeedV1DarkCookie && self.isResolvedDark {
-                    // One-time V0 -> V1 migration so an existing V0 light-mode session starts dark on first V1 launch.
-                    self.preferences.didSeedV1DarkCookie = true
-                    await created.updateAppearanceCookieOnly(resolvedDark: true)
-                    created.loadHome()
-                } else {
-                    await created.loadHomeEnsuringThemeCookie(resolvedDark: self.isResolvedDark)
-                }
-            } catch {
-                Self.logger.error("Failed to start MinimalX engine: \(error.localizedDescription, privacy: .public)")
-                self.errorPlaceholder.stringValue = "Minimal X could not start: \(error.localizedDescription)"
-                self.errorPlaceholder.isHidden = false
-                self.bannerView.apply(state: .resourceWarning(error.localizedDescription))
-            }
-        }
-    }
-
-    private func attachEngine(_ created: MinimalXWebEngine) {
-        engine = created
-        errorPlaceholder.isHidden = true
-
-        let webView = created.webView
-        webView.translatesAutoresizingMaskIntoConstraints = false
-        webView.alphaValue = created.isContentCovered ? 0 : 1
-        webContainer.addSubview(webView, positioned: .below, relativeTo: pullIndicatorView)
-        NSLayoutConstraint.activate([
-            webView.leadingAnchor.constraint(equalTo: webContainer.leadingAnchor),
-            webView.trailingAnchor.constraint(equalTo: webContainer.trailingAnchor),
-            webView.topAnchor.constraint(equalTo: webContainer.topAnchor),
-            webView.bottomAnchor.constraint(equalTo: webContainer.bottomAnchor),
-        ])
-
-        syncAppearance()
-
-        created.onRevealChange = { [weak self] covered, reason in
-            self?.handleRevealChange(covered: covered, reason: reason)
-        }
-        created.onPostLoginStateRestored = { [weak self] minimal, hideComposer in
-            guard let self else { return }
-            self.preferences.minimalModeEnabled = minimal
-            self.preferences.hideInlineComposer = hideComposer
-            self.syncControls()
-        }
-        created.onCreateChildWindow = { [weak self] childEngine, features in
-            guard let self else { return }
-            self.onOpenChildEngine?(childEngine, features, self)
-        }
-        created.onOpenURLInNewWindow = { [weak self] url in
-            guard let self else { return }
-            self.onOpenURLInNewWindow?(url, self)
-        }
-        created.onCloseRequested = { [weak self] in
-            guard let self, self.isSecondaryWindow else { return }
-            self.window?.close()
-        }
-        created.onBannerChange = { [weak self] state in
-            self?.bannerView.apply(state: state)
-        }
-        created.onThemeColorChange = { [weak self] _ in
-            self?.syncAppearance()
-        }
-        created.onPullVisualStateChange = { [weak self] visual, isRefreshing in
-            self?.pullIndicatorView.update(state: visual, isRefreshing: isRefreshing)
-        }
-        created.onStateChange = { [weak self] in
-            guard let self else { return }
-            self.syncControls()
-            if let engine = self.engine {
-                let hairlineActive = engine.isLoading || engine.isContentCovered
-                let hairlineProgress = (engine.isContentCovered && !engine.isLoading)
-                    ? max(0.9, engine.estimatedProgress)
-                    : engine.estimatedProgress
-                self.progressHairlineView.update(
-                    progress: hairlineProgress,
-                    isLoading: hairlineActive
-                )
-                self.logNavigationStateIfNeeded(for: engine)
-            }
-        }
-
-        if launchForcedFullX {
-            bannerView.apply(state: .resourceWarning("Option key held at launch — started in Full X mode."))
-        } else {
-            bannerView.apply(state: created.bannerState)
-        }
-        syncControls()
-    }
-
-    private func handleRevealChange(covered: Bool, reason: String) {
-        guard let engine, let webView = self.engine?.webView else { return }
-
-        if covered {
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0
-                webView.animator().alphaValue = 0
-            }
-            webView.alphaValue = 0
-            return
-        }
-
-        logNavigationStateIfNeeded(for: engine, forceWhenCoveredTransitions: true)
-        let pageState = engine.lastPageState
-        Self.logger.notice(
-            "Reveal reason=\(reason, privacy: .public) minimalActive=\(pageState?.minimalActive ?? false) composerHidden=\(pageState?.composerHidden ?? false) postBtn=\(pageState?.composerIncludesPostButton ?? false) tweets=\(pageState?.tweetCount ?? 0)"
-        )
-
-        let duration: TimeInterval = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.15
-        if duration == 0 {
-            webView.alphaValue = 1
-        } else {
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = duration
-                webView.animator().alphaValue = 1
-            }
-        }
-    }
-
-    private func logNavigationStateIfNeeded(
-        for engine: MinimalXWebEngine,
-        forceWhenCoveredTransitions: Bool = false
-    ) {
-        guard let pageState = engine.lastPageState,
-              (!engine.isLoading || forceWhenCoveredTransitions) else {
-            return
-        }
-        let host = engine.currentURL?.host ?? "none"
-        let title = engine.webView.title ?? ""
-        let signature = "\(host)|\(pageState.pathname)|\(title)|\(pageState.minimalActive)|\(pageState.reason.rawValue)|\(pageState.composerHidden)|\(pageState.composerIncludesPostButton)|\(pageState.composerStopReason)"
-        guard signature != lastLoggedNavigationSignature else { return }
-        lastLoggedNavigationSignature = signature
-        let winFrame = NSStringFromRect(window?.frame ?? .zero)
-        let minW = Int((window?.minSize.width ?? 0).rounded())
-        let maxW = Int((window?.maxSize.width ?? 0).rounded())
-        let contentW = Int((window?.contentView?.bounds.width ?? 0).rounded())
-        Self.logger.notice(
-            "Loaded host=\(host, privacy: .public) path=\(pageState.pathname, privacy: .private) title=\(title, privacy: .private) minimalActive=\(pageState.minimalActive) reason=\(pageState.reason.rawValue, privacy: .public) composerHidden=\(pageState.composerHidden) postBtn=\(pageState.composerIncludesPostButton) stop=\(pageState.composerStopReason, privacy: .public) depth=\(pageState.composerDepth) windowFrame=\(winFrame, privacy: .public) contentW=\(contentW, privacy: .public) minW=\(minW, privacy: .public) maxW=\(maxW, privacy: .public)"
-        )
     }
 
     // MARK: - Layout & Appearance
 
     private func setupContentLayout(in window: NSWindow) {
-        // Keep translatesAutoresizingMaskIntoConstraints = true on NSWindow.contentView so Auto Layout
-        // never overrides NSWindow's locked 500pt width with an intrinsic hugging size.
+        // Keep translatesAutoresizingMaskIntoConstraints = true on the content view so Auto Layout
+        // never fights the window's column-locked width.
         let rootView = NSView(frame: window.contentRect(forFrameRect: window.frame))
         rootView.autoresizingMask = [.width, .height]
+        columnsStack.orientation = .horizontal
+        columnsStack.spacing = 0
+        columnsStack.alignment = .top
+        columnsStack.distribution = .fill
+        columnsStack.translatesAutoresizingMaskIntoConstraints = false
 
-        webContainer.translatesAutoresizingMaskIntoConstraints = false
-        errorPlaceholder.alignment = .center
-        errorPlaceholder.textColor = .secondaryLabelColor
-        errorPlaceholder.font = NSFont.systemFont(ofSize: 13)
-        errorPlaceholder.translatesAutoresizingMaskIntoConstraints = false
-        errorPlaceholder.isHidden = true
-
-        webContainer.addSubview(errorPlaceholder)
-        webContainer.addSubview(pullIndicatorView)
-        webContainer.addSubview(progressHairlineView)
-
-        rootView.addSubview(bannerView)
-        rootView.addSubview(webContainer)
+        // Columns live in a sideways-only scroll view. Swipes over a page go to X (and Back/Forward);
+        // swipes over the toolbar row, or the scroller, move between columns.
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.drawsBackground = false
+        // Columns draw their own toolbars under the transparent title bar; do not inset below it.
+        scrollView.automaticallyAdjustsContentInsets = false
+        scrollView.contentInsets = NSEdgeInsetsZero
+        scrollView.hasHorizontalScroller = true
+        scrollView.hasVerticalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.horizontalScrollElasticity = .none
+        scrollView.verticalScrollElasticity = .none
+        documentView.translatesAutoresizingMaskIntoConstraints = false
+        documentView.addSubview(columnsStack)
+        scrollView.documentView = documentView
+        rootView.addSubview(scrollView)
         window.contentView = rootView
 
+        let clip = scrollView.contentView
         NSLayoutConstraint.activate([
-            bannerView.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
-            bannerView.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
-            bannerView.topAnchor.constraint(equalTo: rootView.topAnchor),
+            scrollView.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
+            scrollView.topAnchor.constraint(equalTo: rootView.topAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
 
-            webContainer.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
-            webContainer.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
-            webContainer.topAnchor.constraint(equalTo: bannerView.bottomAnchor),
-            webContainer.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
+            documentView.leadingAnchor.constraint(equalTo: clip.leadingAnchor),
+            documentView.topAnchor.constraint(equalTo: clip.topAnchor),
+            documentView.heightAnchor.constraint(equalTo: clip.heightAnchor),
 
-            progressHairlineView.leadingAnchor.constraint(equalTo: webContainer.leadingAnchor),
-            progressHairlineView.trailingAnchor.constraint(equalTo: webContainer.trailingAnchor),
-            progressHairlineView.topAnchor.constraint(equalTo: webContainer.topAnchor),
-            progressHairlineView.heightAnchor.constraint(equalToConstant: 2),
-
-            pullIndicatorView.centerXAnchor.constraint(equalTo: webContainer.centerXAnchor),
-            pullIndicatorView.topAnchor.constraint(equalTo: webContainer.topAnchor, constant: 10),
-            pullIndicatorView.widthAnchor.constraint(equalToConstant: 28),
-            pullIndicatorView.heightAnchor.constraint(equalToConstant: 28),
-
-            errorPlaceholder.centerXAnchor.constraint(equalTo: webContainer.centerXAnchor),
-            errorPlaceholder.centerYAnchor.constraint(equalTo: webContainer.centerYAnchor),
-            errorPlaceholder.leadingAnchor.constraint(greaterThanOrEqualTo: webContainer.leadingAnchor, constant: 24),
-            errorPlaceholder.trailingAnchor.constraint(lessThanOrEqualTo: webContainer.trailingAnchor, constant: -24),
+            columnsStack.leadingAnchor.constraint(equalTo: documentView.leadingAnchor),
+            columnsStack.trailingAnchor.constraint(equalTo: documentView.trailingAnchor),
+            columnsStack.topAnchor.constraint(equalTo: documentView.topAnchor),
+            columnsStack.bottomAnchor.constraint(equalTo: documentView.bottomAnchor),
         ])
     }
 
@@ -557,7 +593,10 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSWindo
                 guard let self else { return }
                 self.syncAppearance()
                 if self.preferences.appearance == .system {
-                    await self.engine?.updateAppearanceCookieOnly(resolvedDark: self.isResolvedDark)
+                    let resolvedDark = self.isResolvedDark
+                    for column in self.columns {
+                        await column.applySystemAppearanceChange(resolvedDark: resolvedDark)
+                    }
                 }
             }
         }
@@ -565,280 +604,16 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSWindo
 
     private func syncAppearance() {
         guard let window else { return }
-        syncModeToggleButton()
-        syncComposerToggleButton()
         let isDark = window.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        let canvasColor = engine?.pageThemeColor ?? (isDark ? .black : .white)
-        window.backgroundColor = canvasColor
-        engine?.applyAppearance(isDark: isDark, themeColor: canvasColor)
-    }
-
-    private func wireBannerActions() {
-        bannerView.onSwitchToFullX = { [weak self] in
-            guard let self else { return }
-            self.preferences.minimalModeEnabled = false
-            self.engine?.setMinimalModeEnabled(false)
-            self.syncControls()
-        }
-        bannerView.onReload = { [weak self] in
-            self?.engine?.refreshFeed()
-        }
-        bannerView.onOpenInSafari = { [weak self] in
-            self?.openCurrentPageInSafari(nil)
-        }
-        bannerView.onDismiss = { [weak self] in
-            self?.engine?.dismissBanner()
-            self?.bannerView.apply(state: .none)
+        let fallback: NSColor = isDark ? .black : .white
+        window.backgroundColor = activeColumn?.pageThemeColor ?? fallback
+        for column in columns {
+            column.syncAppearance(isDark: isDark, canvasColor: column.pageThemeColor ?? fallback)
         }
     }
+}
 
-    private func syncControls() {
-        syncModeToggleButton()
-        syncComposerToggleButton()
-        hideComposerMenuItem?.state = isHideInlineComposerEnabled ? .on : .off
-        inspectorMenuItem?.state = isWebInspectorEnabled ? .on : .off
-        for (option, item) in appearanceMenuItems {
-            item.state = (option == currentAppearance) ? .on : .off
-        }
-        onMenuStateNeedsUpdate?()
-    }
-
-    private func syncModeToggleButton() {
-        guard let button = modeToggleButton else { return }
-        let minimal = isMinimalModeEnabled
-        let desc = minimal ? "Left Panel Hidden (Minimal Mode)" : "Left Panel Visible (Full X)"
-        button.image = toggleImage(Self.leftPanelSymbol, isShown: !minimal, description: desc)
-        button.toolTip = minimal
-            ? "Show Left Panel (⌘⇧M)"
-            : "Hide Left Panel (⌘⇧M)"
-    }
-
-    private func syncComposerToggleButton() {
-        guard let button = composerToggleButton else { return }
-        let hidden = isHideInlineComposerEnabled
-        let desc = hidden ? "Composer Hidden" : "Composer Visible"
-        button.image = toggleImage(Self.composerSymbol, isShown: !hidden, description: desc)
-        button.toolTip = hidden ? "Show Composer" : "Hide Composer"
-    }
-
-    // MARK: - Toolbar (Quiet Icon-Only Chrome)
-
-    // Each icon names what appears on screen, so a glance at the toolbar tells the story:
-    // sidebar.left = X's left panel; house = home feed; square.and.pencil = the post composer;
-    // bell = notifications; plus.circle = one more window; ellipsis.circle = more actions.
-    // Toggles keep one shape and only change brightness: white = shown, grey = hidden.
-    private static let leftPanelSymbol = "sidebar.left"
-    private static let composerSymbol = "square.and.pencil"
-
-    /// Bakes the state color into the symbol: toolbar buttons draw template images in one system tint,
-    /// which would hide the white/grey state.
-    private func toggleImage(_ symbol: String, isShown: Bool, description: String) -> NSImage? {
-        // Resolve concrete colors for the window's appearance: dynamic colors inside a baked image
-        // can resolve against the wrong appearance and vanish.
-        let appearance = window?.effectiveAppearance ?? NSApp.effectiveAppearance
-        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        let color: NSColor = isShown
-            ? (isDark ? .white : .black)
-            : NSColor(white: isDark ? 0.42 : 0.62, alpha: 1)
-        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: description)?
-            .withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors: [color]))
-        image?.isTemplate = false
-        return image
-    }
-
-    private func setupToolbar(for window: NSWindow) {
-        let toolbar = NSToolbar(identifier: Self.toolbarIdentifier)
-        toolbar.delegate = self
-        toolbar.displayMode = .iconOnly
-        toolbar.allowsUserCustomization = false
-        window.toolbar = toolbar
-    }
-
-    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [
-            ToolbarItemID.modeToggle,
-            ToolbarItemID.home,
-            .flexibleSpace,
-            ToolbarItemID.composerToggle,
-            ToolbarItemID.notifications,
-            ToolbarItemID.newWindow,
-            ToolbarItemID.actionsMenu,
-        ]
-    }
-
-    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        toolbarDefaultItemIdentifiers(toolbar)
-    }
-
-    func toolbar(
-        _ toolbar: NSToolbar,
-        itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier,
-        willBeInsertedIntoToolbar flag: Bool
-    ) -> NSToolbarItem? {
-        switch itemIdentifier {
-        case ToolbarItemID.home:
-            let button = makeIconButton(symbol: "house", tooltip: "Home / Scroll to Top / Refresh (⌘⇧H)", action: #selector(navigateHome(_:)))
-            let item = wrapButtonItem(id: itemIdentifier, label: "Home", button: button)
-            item.isNavigational = true
-            return item
-
-        case ToolbarItemID.modeToggle:
-            let button = makeIconButton(
-                symbol: Self.leftPanelSymbol,
-                tooltip: "Show Left Panel (⌘⇧M)",
-                action: #selector(toggleMinimalMode(_:))
-            )
-            button.imagePosition = .imageOnly
-            button.imageScaling = .scaleProportionallyDown
-            button.translatesAutoresizingMaskIntoConstraints = false
-            NSLayoutConstraint.activate([
-                button.widthAnchor.constraint(equalToConstant: 30),
-                button.heightAnchor.constraint(equalToConstant: 24),
-            ])
-            modeToggleButton = button
-            syncModeToggleButton()
-            let item = wrapButtonItem(id: itemIdentifier, label: "Left Panel", button: button)
-            item.isNavigational = true
-            return item
-
-        case ToolbarItemID.composerToggle:
-            let button = makeIconButton(
-                symbol: Self.composerSymbol,
-                tooltip: "Show Composer",
-                action: #selector(toggleHideInlineComposer(_:))
-            )
-            button.imagePosition = .imageOnly
-            button.imageScaling = .scaleProportionallyDown
-            button.translatesAutoresizingMaskIntoConstraints = false
-            NSLayoutConstraint.activate([
-                button.widthAnchor.constraint(equalToConstant: 30),
-                button.heightAnchor.constraint(equalToConstant: 24),
-            ])
-            composerToggleButton = button
-            syncComposerToggleButton()
-            return wrapButtonItem(id: itemIdentifier, label: "Composer", button: button)
-
-        case ToolbarItemID.notifications:
-            let button = makeFixedIconButton(
-                symbol: "bell",
-                tooltip: "Notifications (⌘⇧N)",
-                action: #selector(openNotifications(_:))
-            )
-            return wrapButtonItem(id: itemIdentifier, label: "Notifications", button: button)
-
-        case ToolbarItemID.newWindow:
-            let button = makeFixedIconButton(
-                symbol: "plus.circle",
-                tooltip: "New Window (⌘N)",
-                action: #selector(openDuplicateWindow(_:))
-            )
-            return wrapButtonItem(id: itemIdentifier, label: "New Window", button: button)
-
-        case ToolbarItemID.actionsMenu:
-            let menuItem = NSMenuToolbarItem(itemIdentifier: itemIdentifier)
-            menuItem.label = "More"
-            menuItem.image = NSImage(systemSymbolName: "ellipsis.circle", accessibilityDescription: "More")
-            menuItem.showsIndicator = false
-            menuItem.menu = makeActionsMenu()
-            return menuItem
-
-        default:
-            return nil
-        }
-    }
-
-    private func makeIconButton(symbol: String, tooltip: String, action: Selector) -> NSButton {
-        let button = NSButton(
-            image: NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip) ?? NSImage(),
-            target: self,
-            action: action
-        )
-        button.bezelStyle = .texturedRounded
-        button.toolTip = tooltip
-        return button
-    }
-
-    private func makeFixedIconButton(symbol: String, tooltip: String, action: Selector) -> NSButton {
-        let button = makeIconButton(symbol: symbol, tooltip: tooltip, action: action)
-        button.imagePosition = .imageOnly
-        button.imageScaling = .scaleProportionallyDown
-        button.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            button.widthAnchor.constraint(equalToConstant: 30),
-            button.heightAnchor.constraint(equalToConstant: 24),
-        ])
-        return button
-    }
-
-    private func wrapButtonItem(id: NSToolbarItem.Identifier, label: String, button: NSButton) -> NSToolbarItem {
-        let item = NSToolbarItem(itemIdentifier: id)
-        item.label = label
-        item.view = button
-        return item
-    }
-
-    private func makeActionsMenu() -> NSMenu {
-        let menu = NSMenu(title: "Actions")
-
-        let composerItem = NSMenuItem(
-            title: "Hide Composer",
-            action: #selector(toggleHideInlineComposer(_:)),
-            keyEquivalent: ""
-        )
-        composerItem.target = self
-        composerItem.state = isHideInlineComposerEnabled ? .on : .off
-        hideComposerMenuItem = composerItem
-        menu.addItem(composerItem)
-
-        let appearanceSubmenuItem = NSMenuItem(title: "Appearance", action: nil, keyEquivalent: "")
-        let appearanceSubmenu = NSMenu(title: "Appearance")
-        appearanceMenuItems.removeAll()
-
-        let entries: [(MinimalXAppearance, String, Selector)] = [
-            (.dark, "Dark", #selector(selectDarkAppearance(_:))),
-            (.light, "Light", #selector(selectLightAppearance(_:))),
-            (.system, "Use System Setting", #selector(selectSystemAppearance(_:))),
-        ]
-        for (option, title, action) in entries {
-            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
-            item.target = self
-            item.state = (option == currentAppearance) ? .on : .off
-            appearanceMenuItems[option] = item
-            appearanceSubmenu.addItem(item)
-        }
-        appearanceSubmenuItem.submenu = appearanceSubmenu
-        menu.addItem(appearanceSubmenuItem)
-
-        let safariItem = NSMenuItem(
-            title: "Open Current Page in Safari",
-            action: #selector(openCurrentPageInSafari(_:)),
-            keyEquivalent: ""
-        )
-        safariItem.target = self
-        menu.addItem(safariItem)
-
-        menu.addItem(.separator())
-
-        let inspectorItem = NSMenuItem(
-            title: "Enable Web Inspector",
-            action: #selector(toggleWebInspector(_:)),
-            keyEquivalent: ""
-        )
-        inspectorItem.target = self
-        inspectorItem.state = isWebInspectorEnabled ? .on : .off
-        inspectorMenuItem = inspectorItem
-        menu.addItem(inspectorItem)
-
-        menu.addItem(.separator())
-
-        let clearItem = NSMenuItem(
-            title: "Clear Local Session…",
-            action: #selector(requestClearLocalSession(_:)),
-            keyEquivalent: ""
-        )
-        clearItem.target = self
-        menu.addItem(clearItem)
-
-        return menu
-    }
+/// Holds the row of columns inside the sideways scroll view; top-left origin like the window content.
+final class ColumnsDocumentView: NSView {
+    override var isFlipped: Bool { true }
 }

@@ -67,6 +67,42 @@ struct AppearanceAndPullToRefreshTests {
         #expect(afterExplicitDark?.value == "2")
     }
 
+    @Test("Page loads align X's night_mode with the app's Appearance: Dark overrides Light, Dim counts as dark")
+    @MainActor
+    func themeCookieAlignsWithAppearance() async throws {
+        // Pure decision table.
+        #expect(XThemeCookieManager.alignedNightModeValue(existing: [], resolvedDark: true) == "2")
+        #expect(XThemeCookieManager.alignedNightModeValue(existing: ["0"], resolvedDark: true) == "2")
+        #expect(XThemeCookieManager.alignedNightModeValue(existing: ["2"], resolvedDark: true) == nil)
+        #expect(XThemeCookieManager.alignedNightModeValue(existing: ["1"], resolvedDark: true) == nil)
+        #expect(XThemeCookieManager.alignedNightModeValue(existing: ["2", "0"], resolvedDark: true) == "2")
+        #expect(XThemeCookieManager.alignedNightModeValue(existing: [], resolvedDark: false) == nil)
+        #expect(XThemeCookieManager.alignedNightModeValue(existing: ["0"], resolvedDark: false) == nil)
+        #expect(XThemeCookieManager.alignedNightModeValue(existing: ["2"], resolvedDark: false) == "0")
+        #expect(XThemeCookieManager.alignedNightModeValue(existing: ["1"], resolvedDark: false) == "0")
+
+        _ = NSApplication.shared
+        let dataStore = WKWebsiteDataStore.nonPersistent()
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = dataStore
+        let webView = WKWebView(frame: .zero, configuration: config)
+        let store = dataStore.httpCookieStore
+        defer { _ = (dataStore, webView) }
+        func values() async -> [String] {
+            await store.allCookies().filter { $0.name == XThemeCookieManager.cookieName }.map(\.value)
+        }
+
+        // The reported case: X saved Light (night_mode=0) while the app is Dark.
+        await store.setCookie(try #require(XThemeCookieManager.makeNightModeCookie(value: "0")))
+        #expect(await XThemeCookieManager.alignNightModeCookie(in: store, resolvedDark: true) == true)
+        #expect(await values() == ["2"])
+        // Already aligned: no write.
+        #expect(await XThemeCookieManager.alignNightModeCookie(in: store, resolvedDark: true) == false)
+        // App switched to Light.
+        #expect(await XThemeCookieManager.alignNightModeCookie(in: store, resolvedDark: false) == true)
+        #expect(await values() == ["0"])
+    }
+
     @Test("PullToRefreshTracker ignores wheel mice, momentum inertia, mid-scroll pulls, and horizontal swipes")
     func pullTrackerRejections() {
         var tracker = PullToRefreshTracker()

@@ -1978,6 +1978,19 @@ struct WebKitIntegrationTests {
 
     @Test("Notifications switches through X's own router without reloading the document")
     func notificationsUseInAppRouter() async throws {
+        try await assertInAppRoute(path: "/notifications", testID: "AppTabBar_Notifications_Link") { await $0.openNotifications() }
+    }
+
+    @Test("Search switches to X's /explore search page through X's own router without reloading the document")
+    func searchUsesInAppRouter() async throws {
+        try await assertInAppRoute(path: "/explore", testID: "AppTabBar_Explore_Link") { await $0.openSearch() }
+    }
+
+    private func assertInAppRoute(
+        path: String,
+        testID: String,
+        open: (MinimalXWebEngine) async -> Void
+    ) async throws {
         let harness = try await FixtureHarness()
         defer { harness.cleanup() }
         try await harness.loadFixture(html: Self.loggedInHomeHTML(), url: "https://x.com/home")
@@ -1986,11 +1999,11 @@ struct WebKitIntegrationTests {
         _ = try await harness.evalDict(#"""
         (() => {
           const link = document.createElement("a");
-          link.href = "/notifications";
-          link.setAttribute("data-testid", "AppTabBar_Notifications_Link");
+          link.href = "\#(path)";
+          link.setAttribute("data-testid", "\#(testID)");
           link.addEventListener("click", (e) => {
             e.preventDefault();
-            history.pushState({}, "", "/notifications");
+            history.pushState({}, "", "\#(path)");
             globalThis.__routerHandled = true;
           });
           document.querySelector('header[role="banner"] nav').appendChild(link);
@@ -1998,11 +2011,11 @@ struct WebKitIntegrationTests {
           return {};
         })()
         """#)
-        await harness.engine.openNotifications()
+        await open(harness.engine)
         let after = try await harness.evalDict(#"""
         ({ path: location.pathname, routed: globalThis.__routerHandled === true, same: globalThis.__sameDocument || "" })
         """#)
-        #expect(after["path"] as? String == "/notifications")
+        #expect(after["path"] as? String == path)
         #expect(after["routed"] as? Bool == true)
         #expect(after["same"] as? String == "yes")
         #expect(harness.engine.isLoading == false)
@@ -2085,6 +2098,49 @@ struct WebKitIntegrationTests {
       document.addEventListener('DOMContentLoaded', () => obs.disconnect(), { once: true });
     })();
     """#
+
+    @Test("Opening an X page in a new window hands its URL to the app (shown as a new column) instead of creating a popup")
+    func newWindowXLinkBecomesColumnRequest() async throws {
+        let harness = try await FixtureHarness()
+        defer { harness.cleanup() }
+        var requested: [URL] = []
+        var createdChildren: [MinimalXWebEngine] = []
+        defer { createdChildren.forEach { $0.tearDown() } }
+        harness.engine.onOpenURLInNewWindow = { requested.append($0) }
+        harness.engine.onCreateChildWindow = { child, _ in createdChildren.append(child) }
+
+        try await harness.loadFixture(html: Self.loggedInHomeHTML(), url: "https://x.com/home")
+        _ = try await harness.engine.webView.evaluateJavaScript(
+            #"void window.open("https://x.com/jack/status/20", "_blank");"#,
+            in: nil,
+            contentWorld: .defaultClient
+        )
+        try await harness.waitUntil(timeoutSeconds: 3.0) { requested.count == 1 }
+        #expect(requested.first?.absoluteString == "https://x.com/jack/status/20")
+        #expect(createdChildren.isEmpty)
+        #expect(harness.engine.activePopupCount == 0)
+        #expect(harness.engine.currentURL?.path == "/home")
+    }
+
+    @Test("A page title change (X's unread count) notifies the app and yields the toolbar badge text")
+    func titleChangeNotifiesState() async throws {
+        let harness = try await FixtureHarness()
+        defer { harness.cleanup() }
+        try await harness.loadFixture(html: Self.loggedInHomeHTML(), url: "https://x.com/home")
+        #expect(XPageSection.of(harness.engine.currentURL) == .home)
+
+        var titlesSeen: [String] = []
+        harness.engine.onStateChange = { [weak engine = harness.engine] in
+            if let title = engine?.webView.title { titlesSeen.append(title) }
+        }
+        _ = try await harness.engine.webView.evaluateJavaScript(
+            #"document.title = "(4) Home / X";"#,
+            in: nil,
+            contentWorld: .defaultClient
+        )
+        try await harness.waitUntil(timeoutSeconds: 3.0) { titlesSeen.contains("(4) Home / X") }
+        #expect(XPageTitle.unreadBadgeText(fromTitle: harness.engine.webView.title) == "4")
+    }
 
     @Test("Opening a new in-app window builds an isolated child MinimalXWebEngine with rules, bridge, and preserved window.opener")
     func childWindowInheritsMinimalEngineAndPreservesOpener() async throws {

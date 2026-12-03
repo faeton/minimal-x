@@ -35,6 +35,11 @@ final class MainMenuBuilder {
             action: #selector(MainWindowController.openDuplicateWindow(_:)),
             keyEquivalent: "n"
         )
+        fileMenu.addItem(
+            withTitle: "New Column",
+            action: #selector(MainWindowController.newColumn(_:)),
+            keyEquivalent: "t"
+        )
         fileMenuItem.submenu = fileMenu
         mainMenu.addItem(fileMenuItem)
 
@@ -144,6 +149,14 @@ final class MainMenuBuilder {
         )
         notifications.keyEquivalentModifierMask = [.command, .shift]
         navMenu.addItem(notifications)
+
+        let search = NSMenuItem(
+            title: "Search",
+            action: #selector(MainWindowController.openSearch(_:)),
+            keyEquivalent: "F"
+        )
+        search.keyEquivalentModifierMask = [.command, .shift]
+        navMenu.addItem(search)
 
         let back = NSMenuItem(
             title: "Back",

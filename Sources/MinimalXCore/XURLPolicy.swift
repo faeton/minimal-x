@@ -29,7 +29,10 @@ public enum XNavigationDecision: Sendable, Equatable {
 
 /// Policy decision for `WKUIDelegate.webView(_:createWebViewWith:for:windowFeatures:)`.
 public enum XPopupDecision: Sendable, Equatable {
+    /// Sign-in and blank popups: a real popup window that keeps `window.opener` (OAuth needs it).
     case createPopupWindow
+    /// Ordinary X pages (Open Link in New Window, `target=_blank`): shown as a new column instead.
+    case openInNewColumn(URL)
     case openExternally(URL)
     case cancel
 }
@@ -38,6 +41,8 @@ public enum XPopupDecision: Sendable, Equatable {
 public enum XURLPolicy {
     public static let homeURL = URL(string: "https://x.com/home")!
     public static let notificationsURL = URL(string: "https://x.com/notifications")!
+    /// X's standard search page (search box, trends, and topic tabs).
+    public static let searchURL = URL(string: "https://x.com/explore")!
 
     /// URL a duplicated window opens: the current in-app X page, or `/home` for auth, overlay, external, or missing pages.
     public static func duplicableURL(_ url: URL?) -> URL {
@@ -287,8 +292,10 @@ public enum XURLPolicy {
         }
 
         switch classify(destinationURL) {
-        case .authOrChallenge, .minimalHome, .minimalThread, .minimalBrowse, .overlayOnX, .standardX:
+        case .authOrChallenge:
             return .createPopupWindow
+        case .minimalHome, .minimalThread, .minimalBrowse, .overlayOnX, .standardX:
+            return .openInNewColumn(destinationURL)
         case .external:
             return .openExternally(destinationURL)
         case .blocked:
