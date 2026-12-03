@@ -451,40 +451,6 @@ public final class MinimalXWebEngine: NSObject {
         }
     }
 
-    /// Refreshes after user inactivity unless that could lose work or interrupt a flow.
-    /// Returns the blocking reason, or nil when the refresh started.
-    @discardableResult
-    public func refreshIfIdleSafe() async -> String? {
-        guard let url = currentURL else { return "noPage" }
-        switch XURLPolicy.classify(url) {
-        case .authOrChallenge, .external, .blocked:
-            return "route"
-        case .minimalHome, .minimalThread, .minimalBrowse, .overlayOnX, .standardX:
-            break
-        }
-        // Settings forms can hold unsaved choices; never reload them unattended.
-        let path = url.path.lowercased()
-        if path == "/settings" || path.hasPrefix("/settings/") {
-            return "route"
-        }
-        if isLoading || isPullRefreshing || revealGate.isContentCovered {
-            return "busy"
-        }
-        if lastPageState?.authOrChallengeDetected == true {
-            return "auth"
-        }
-        let blocker = try? await webView.evaluateJavaScript(
-            "globalThis.__minimalXBridge && globalThis.__minimalXBridge.idleRefreshBlocker ? globalThis.__minimalXBridge.idleRefreshBlocker() : ''",
-            in: nil,
-            contentWorld: .defaultClient
-        ) as? String
-        if let blocker, !blocker.isEmpty {
-            return blocker
-        }
-        refreshFeed()
-        return nil
-    }
-
     /// Context-aware Home action:
     /// - On `/home` and scrolled down: smooth-scroll to top.
     /// - On `/home` and already at top: refresh feed.

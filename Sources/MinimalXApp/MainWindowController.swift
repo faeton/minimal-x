@@ -39,9 +39,6 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSWindo
     private var inspectorMenuItem: NSMenuItem?
     private var appearanceMenuItems: [MinimalXAppearance: NSMenuItem] = [:]
     private var lastLoggedNavigationSignature: String = ""
-    private var idleSchedule = IdleRefreshSchedule(now: Date())
-    private var idleTimer: Timer?
-    private var activityMonitor: Any?
     private var onWindowClosed: ((MainWindowController) -> Void)?
 
     var onMenuStateNeedsUpdate: (() -> Void)?
@@ -151,7 +148,6 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSWindo
         }
         setupAppearanceObserver(for: window)
         wireBannerActions()
-        startIdleRefreshTracking()
         if let existingEngine {
             attachEngine(existingEngine)
         } else {
@@ -208,7 +204,6 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSWindo
 
     func windowWillClose(_ notification: Notification) {
         if isSecondaryWindow {
-            stopIdleRefreshTracking()
             engine?.tearDown()
             engine = nil
             let callback = onWindowClosed
@@ -331,64 +326,6 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSWindo
         let resolvedDark = isResolvedDark
         Task { [weak self] in
             await self?.engine?.updateAppearanceCookieAndReload(resolvedDark: resolvedDark)
-        }
-    }
-
-    // MARK: - Idle Auto-Refresh
-
-    /// Any key press, click, scroll, or trackpad gesture in this window restarts the 5-minute countdown.
-    private func startIdleRefreshTracking() {
-        idleSchedule = IdleRefreshSchedule(interval: preferences.idleRefreshInterval, now: Date())
-        let activityEvents: NSEvent.EventTypeMask = [
-            .keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .leftMouseDragged,
-            .scrollWheel, .magnify, .swipe, .rotate, .smartMagnify,
-        ]
-        activityMonitor = NSEvent.addLocalMonitorForEvents(matching: activityEvents) { [weak self] event in
-            if let self, event.window === self.window {
-                self.idleSchedule.noteActivity(at: Date())
-            }
-            return event
-        }
-        scheduleIdleTimer()
-    }
-
-    private func stopIdleRefreshTracking() {
-        idleTimer?.invalidate()
-        idleTimer = nil
-        if let activityMonitor {
-            NSEvent.removeMonitor(activityMonitor)
-        }
-        activityMonitor = nil
-    }
-
-    private func scheduleIdleTimer() {
-        idleTimer?.invalidate()
-        // Activity only moves the deadline; the timer re-checks it when it fires instead of being rebuilt per event.
-        let delay = max(1, idleSchedule.delayUntilDue(now: Date()))
-        idleTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.handleIdleTimerFired()
-            }
-        }
-        idleTimer?.tolerance = 2
-    }
-
-    private func handleIdleTimerFired() {
-        guard idleSchedule.isDue(now: Date()) else {
-            scheduleIdleTimer()
-            return
-        }
-        guard let engine, window?.isVisible == true || window?.isMiniaturized == true else {
-            idleSchedule.didAttemptRefresh(at: Date(), refreshed: false)
-            scheduleIdleTimer()
-            return
-        }
-        Task { @MainActor [weak self] in
-            let blocker = await engine.refreshIfIdleSafe()
-            guard let self else { return }
-            Self.logger.notice("Idle auto-refresh \(blocker == nil ? "performed" : "deferred reason=\(blocker ?? "")", privacy: .public)")
-            self.idleSchedule.didAttemptRefresh(at: Date(), refreshed: blocker == nil)
-            self.scheduleIdleTimer()
         }
     }
 

@@ -67,38 +67,6 @@ struct AppearanceAndPullToRefreshTests {
         #expect(afterExplicitDark?.value == "2")
     }
 
-    @Test("Idle refresh fires only after 5 minutes of total inactivity; every action restarts the countdown; blocked attempts retry soon")
-    func idleRefreshSchedule() {
-        let t0 = Date(timeIntervalSinceReferenceDate: 1_000_000)
-        var schedule = IdleRefreshSchedule(now: t0)
-        #expect(schedule.interval == 300)
-        #expect(!schedule.isDue(now: t0.addingTimeInterval(299)))
-        #expect(schedule.isDue(now: t0.addingTimeInterval(300)))
-
-        // A scroll at 4:50 restarts the full 5 minutes.
-        schedule.noteActivity(at: t0.addingTimeInterval(290))
-        #expect(!schedule.isDue(now: t0.addingTimeInterval(300)))
-        #expect(!schedule.isDue(now: t0.addingTimeInterval(589)))
-        #expect(schedule.isDue(now: t0.addingTimeInterval(590)))
-        #expect(schedule.delayUntilDue(now: t0.addingTimeInterval(500)) == 90)
-
-        // Blocked (dialog, typing, media): retry after 30s, not a full interval.
-        schedule.didAttemptRefresh(at: t0.addingTimeInterval(590), refreshed: false)
-        #expect(!schedule.isDue(now: t0.addingTimeInterval(619)))
-        #expect(schedule.isDue(now: t0.addingTimeInterval(620)))
-
-        // Performed refresh restarts the full interval.
-        schedule.didAttemptRefresh(at: t0.addingTimeInterval(620), refreshed: true)
-        #expect(!schedule.isDue(now: t0.addingTimeInterval(919)))
-        #expect(schedule.isDue(now: t0.addingTimeInterval(920)))
-
-        // Activity after a blocked attempt restores the full interval.
-        schedule.didAttemptRefresh(at: t0.addingTimeInterval(920), refreshed: false)
-        schedule.noteActivity(at: t0.addingTimeInterval(925))
-        #expect(!schedule.isDue(now: t0.addingTimeInterval(1224)))
-        #expect(schedule.isDue(now: t0.addingTimeInterval(1225)))
-    }
-
     @Test("PullToRefreshTracker ignores wheel mice, momentum inertia, mid-scroll pulls, and horizontal swipes")
     func pullTrackerRejections() {
         var tracker = PullToRefreshTracker()
@@ -172,7 +140,7 @@ struct AppearanceAndPullToRefreshTests {
         }
     }
 
-    @Test("PullToRefreshTracker arms once at 150pt, disarms below 120pt, ignores short pulls, and fires refresh once on release")
+    @Test("PullToRefreshTracker arms once at 600pt, disarms below 480pt, ignores short pulls, and fires refresh once on release")
     func pullTrackerArmHysteresisAndRelease() {
         var tracker = PullToRefreshTracker()
         let eligible = PullToRefreshContext(atTop: true, isRefreshing: false, isDialogOpen: false, isAllowedRoute: true)
@@ -183,40 +151,49 @@ struct AppearanceAndPullToRefreshTests {
         )
         #expect(tracker.isTracking)
 
-        // Short accidental pull to 95pt -> must NOT arm.
-        let at95 = tracker.observe(
-            ScrollWheelSample(hasPreciseDeltas: true, phase: .changed, momentumPhase: .none, deltaX: 0, deltaY: 95),
+        // Short accidental pull to 380pt -> must NOT arm.
+        let at380 = tracker.observe(
+            ScrollWheelSample(hasPreciseDeltas: true, phase: .changed, momentumPhase: .none, deltaX: 0, deltaY: 380),
             context: eligible
         )
-        #expect(!at95.contains(.didArm))
+        #expect(!at380.contains(.didArm))
         #expect(!tracker.isArmed)
 
-        // Pull another 55pt (total 150pt) -> arms ONCE.
-        let at150 = tracker.observe(
-            ScrollWheelSample(hasPreciseDeltas: true, phase: .changed, momentumPhase: .none, deltaX: 0, deltaY: 55),
-            context: eligible
-        )
-        #expect(at150.contains(.didArm))
-        #expect(tracker.isArmed)
-
-        // Pulling further to 180pt does NOT re-fire .didArm.
-        let at180 = tracker.observe(
-            ScrollWheelSample(hasPreciseDeltas: true, phase: .changed, momentumPhase: .none, deltaX: 0, deltaY: 30),
-            context: eligible
-        )
-        #expect(!at180.contains(.didArm))
-        #expect(tracker.isArmed)
-
-        // Pull back to 130pt -> stays armed due to 120pt hysteresis.
+        // Pull back to 300pt -> the ring is only half full.
         _ = tracker.observe(
-            ScrollWheelSample(hasPreciseDeltas: true, phase: .changed, momentumPhase: .none, deltaX: 0, deltaY: -50),
+            ScrollWheelSample(hasPreciseDeltas: true, phase: .changed, momentumPhase: .none, deltaX: 0, deltaY: -80),
+            context: eligible
+        )
+        #expect(!tracker.isArmed)
+        #expect(abs(tracker.visualState.progress - 0.5) < 0.001)
+
+        // Pull another 300pt (total 600pt) -> ring full, arms ONCE.
+        let at600 = tracker.observe(
+            ScrollWheelSample(hasPreciseDeltas: true, phase: .changed, momentumPhase: .none, deltaX: 0, deltaY: 300),
+            context: eligible
+        )
+        #expect(at600.contains(.didArm))
+        #expect(tracker.isArmed)
+        #expect(tracker.visualState.progress == 1)
+
+        // Pulling further to 720pt does NOT re-fire .didArm.
+        let at720 = tracker.observe(
+            ScrollWheelSample(hasPreciseDeltas: true, phase: .changed, momentumPhase: .none, deltaX: 0, deltaY: 120),
+            context: eligible
+        )
+        #expect(!at720.contains(.didArm))
+        #expect(tracker.isArmed)
+
+        // Pull back to 520pt -> stays armed due to 480pt hysteresis.
+        _ = tracker.observe(
+            ScrollWheelSample(hasPreciseDeltas: true, phase: .changed, momentumPhase: .none, deltaX: 0, deltaY: -200),
             context: eligible
         )
         #expect(tracker.isArmed)
 
-        // Pull back to 115pt (< 120pt) -> disarms.
+        // Pull back to 460pt (< 480pt) -> disarms.
         _ = tracker.observe(
-            ScrollWheelSample(hasPreciseDeltas: true, phase: .changed, momentumPhase: .none, deltaX: 0, deltaY: -15),
+            ScrollWheelSample(hasPreciseDeltas: true, phase: .changed, momentumPhase: .none, deltaX: 0, deltaY: -60),
             context: eligible
         )
         #expect(!tracker.isArmed)
@@ -228,13 +205,13 @@ struct AppearanceAndPullToRefreshTests {
         )
         #expect(!disarmedEnd.contains(.didTriggerRefresh))
 
-        // Fresh pull to 160pt + release -> fires .didTriggerRefresh ONCE and resets.
+        // Fresh pull to 640pt + release -> fires .didTriggerRefresh ONCE and resets.
         _ = tracker.observe(
             ScrollWheelSample(hasPreciseDeltas: true, phase: .began, momentumPhase: .none, deltaX: 0, deltaY: 0),
             context: eligible
         )
         _ = tracker.observe(
-            ScrollWheelSample(hasPreciseDeltas: true, phase: .changed, momentumPhase: .none, deltaX: 0, deltaY: 160),
+            ScrollWheelSample(hasPreciseDeltas: true, phase: .changed, momentumPhase: .none, deltaX: 0, deltaY: 640),
             context: eligible
         )
         let triggered = tracker.observe(

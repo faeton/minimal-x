@@ -96,7 +96,7 @@ swift test
 
 ## Success
 
-- `swift test` exits `0` with all 47 tests across 4 suites passing. The tests need a graphical login session (WebKit) but not network access.
+- `swift test` exits `0` with all 45 tests across 4 suites passing. The tests need a graphical login session (WebKit) but not network access.
 - `./scripts/bundle.sh` exits `0` and prints `Built launchable app: .../dist/Minimal X.app`.
 - `plutil -lint` reports `OK`.
 - `codesign --verify --strict --verbose=2` reports `valid on disk` and `satisfies its Designated Requirement`.
@@ -113,5 +113,5 @@ swift test
 
 - Date: 2026-12-02
 - Host: macOS 27.2.1 (arm64), Xcode 27.2, Swift 6.4.2
-- Verified: V1.3 (`1.3.0`) `./scripts/bundle.sh`, `swift test` (47/47), `plutil -lint`, `codesign --verify --strict --verbose=2`, and isolated-copy live launch smoke test against `https://x.com`.
+- Verified: V1.3 (`1.3.0`) `./scripts/bundle.sh`, `swift test` (45/45), `plutil -lint`, `codesign --verify --strict --verbose=2`, and isolated-copy live launch smoke test against `https://x.com`.
 - Verified: `./scripts/install.sh --dest <scratch>` and `./scripts/package.sh` from a copy of only the git-publishable files (fresh-clone equivalent); the unzipped release app passes `codesign --verify --strict`.

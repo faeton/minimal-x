@@ -86,11 +86,11 @@ public enum PullToRefreshEvent: Sendable, Equatable {
 /// - Ignores momentum inertia (`momentumPhase != .none`) so fast flings to top never refresh.
 /// - Requires the gesture to `.began` while already at the top on an eligible non-auth page.
 /// - Cancels on horizontal swipes (`|dx| > 1.5 * |dy|`) to preserve Back/Forward gestures.
-/// - Arms at 150 pt with a single `.didArm` haptic trigger and disarms below 120 pt (hysteresis).
+/// - Arms at 600 pt with a single `.didArm` haptic trigger and disarms below 480 pt (hysteresis).
 /// - Fires `.didTriggerRefresh` once when `.ended` while armed.
 public struct PullToRefreshTracker: Sendable {
-    public static let armThreshold: CGFloat = 150
-    public static let disarmThreshold: CGFloat = 120
+    public static let armThreshold: CGFloat = 600
+    public static let disarmThreshold: CGFloat = 480
     public static let horizontalCancelRatio: CGFloat = 1.5
 
     public private(set) var isTracking: Bool = false

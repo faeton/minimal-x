@@ -11,7 +11,6 @@ final class MinimalXPreferences {
         static let appearance = "appearance"
         static let didSeedV1DarkCookie = "didSeedV1DarkCookie"
         static let windowSession = "windowSession"
-        static let idleRefreshSeconds = "idleRefreshSeconds"
     }
 
     private let defaults: UserDefaults
@@ -61,12 +60,6 @@ final class MinimalXPreferences {
     var windowSession: [MinimalXWindowSnapshot] {
         get { MinimalXWindowSession.decode(defaults.data(forKey: Keys.windowSession)) }
         set { defaults.set(MinimalXWindowSession.encode(newValue), forKey: Keys.windowSession) }
-    }
-
-    /// Inactivity before a window auto-refreshes. Hidden default (5 minutes); overridable for diagnostics only.
-    var idleRefreshInterval: TimeInterval {
-        let raw = defaults.double(forKey: Keys.idleRefreshSeconds)
-        return raw >= 5 ? raw : IdleRefreshSchedule.defaultInterval
     }
 
     var didSeedV1DarkCookie: Bool {

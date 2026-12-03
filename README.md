@@ -18,7 +18,6 @@ Minimal X wraps the real `https://x.com` web app in a calm, narrow macOS window.
 - **Native X browsing intact:** Keeps the "For You" and "Following" tabs, smooth infinite scroll, media playback, and open dialogs working.
 - **Dark mode by default:** Uses dark appearance before the window appears, matches the window background to the page theme color, seeds X's `night_mode=2` cookie when none exists, and supports **Dark**, **Light**, or **Use System Setting**.
 - **Trackpad pull-to-refresh:** Native macOS trackpad pull-to-refresh with a progress ring and haptic feedback. It ignores scroll-wheel mice, momentum scrolling, short accidental pulls, and horizontal swipes.
-- **Idle auto-refresh:** Refreshes each window after 5 minutes without keyboard, mouse, or trackpad input in that window. It waits while a dialog is open, a field or composer contains typed text, audible media is playing, or an authentication page is open.
 - **Flash-free loading and stall recovery:** Fades the page in after the layout is ready and reloads once if X stalls on its splash screen.
 - **Smart Home:** Scrolls smoothly to the top on `/home`, refreshes when already at the top, or returns to `/home` from threads.
 - **Multiple windows and session restore:** Opens duplicate pages or new-window links in matching `500pt` windows. Quitting saves open windows and preferences, and the next launch reopens them.

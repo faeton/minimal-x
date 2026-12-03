@@ -884,36 +884,6 @@
       }
       return false;
     },
-    // Reason an idle auto-refresh must wait, or "" when reloading cannot lose user work.
-    idleRefreshBlocker() {
-      if (getActiveDialogs().length > 0) return "dialog";
-      const active = document.activeElement;
-      if (active && active !== document.body) {
-        const typed =
-          active.isContentEditable
-            ? (active.textContent || "").trim().length > 0
-            : (active.tagName === "INPUT" || active.tagName === "TEXTAREA") &&
-              typeof active.value === "string" &&
-              active.value.length > 0;
-        if (typed) return "editing";
-      }
-      // Count only editor text nodes: the composer placeholder ("What's happening?") is not a draft.
-      for (const el of document.querySelectorAll('[data-testid^="tweetTextarea_"]')) {
-        let typedText = "";
-        for (const node of el.querySelectorAll('[data-text="true"]')) {
-          typedText += node.textContent || "";
-        }
-        if (typedText.trim().length > 0) {
-          return "draft";
-        }
-      }
-      for (const media of document.querySelectorAll("video, audio")) {
-        if (!media.paused && !media.ended && !media.muted && media.volume > 0) {
-          return "media";
-        }
-      }
-      return "";
-    },
     getDocumentID() {
       return DOC_ID;
     },
