@@ -59,17 +59,12 @@
   const DEBOUNCE_MS = 150;
   const MAX_WAIT_MS = 750;
   const SCROLL_QUIET_MS = 200;
-  const SPA_GRACE_MS = 1000;
 
   const state = {
     minimalEnabled: true,
     hideComposer: true,
     layoutCSS: "",
-    provisionalMaxMs: 3000,
     bootAt: performance.now(),
-    provisionalUntil: 0,
-    provisionalTimer: null,
-    confirmedActive: false,
     readyReported: false,
     adoptedStyleSheetApplied: false,
     adoptedSheetInstance: null,
@@ -222,22 +217,6 @@
     for (const el of tagged) {
       el.removeAttribute("data-xmin-role");
     }
-  }
-
-  function clearProvisionalTimer() {
-    if (state.provisionalTimer !== null) {
-      window.clearTimeout(state.provisionalTimer);
-      state.provisionalTimer = null;
-    }
-  }
-
-  function scheduleProvisionalExpiry() {
-    clearProvisionalTimer();
-    const remaining = Math.max(10, Math.ceil(state.provisionalUntil - performance.now()) + 15);
-    state.provisionalTimer = window.setTimeout(() => {
-      state.provisionalTimer = null;
-      evaluate("provisional-expiry", true);
-    }, remaining);
   }
 
   function syncDialogAncestors(activeDialogs) {
@@ -416,8 +395,6 @@
     if (root.dataset.xmin !== "on") {
       root.dataset.xmin = "on";
     }
-    state.provisionalUntil = performance.now() + state.provisionalMaxMs;
-    scheduleProvisionalExpiry();
   }
 
   function evaluate(trigger, forceReport) {
@@ -447,63 +424,32 @@
     if (!state.minimalEnabled) {
       shouldActivate = false;
       reason = "userDisabled";
-      state.confirmedActive = false;
-      state.provisionalUntil = 0;
-      clearProvisionalTimer();
       state.readyReported = true;
     } else if (routeKind === "auth" || authOrChallenge) {
       shouldActivate = false;
       reason = routeKind === "auth" && !authOrChallenge ? "disallowedRoute" : "authOrChallengeDetected";
-      state.confirmedActive = false;
-      state.provisionalUntil = 0;
-      clearProvisionalTimer();
       state.readyReported = true;
     } else if (signedOut) {
       shouldActivate = false;
       reason = "notLoggedIn";
-      state.confirmedActive = false;
-      state.provisionalUntil = 0;
-      clearProvisionalTimer();
       state.readyReported = true;
     } else if (routeKind === "overlay") {
       // Preserve existing minimal state on photo/video/compose overlays to avoid column jumps.
       shouldActivate = currentlyActive && hasPrimary && loggedIn;
       reason = shouldActivate ? "active" : "disallowedRoute";
-      if (!shouldActivate) {
-        state.confirmedActive = false;
-      }
-      state.provisionalUntil = 0;
-      clearProvisionalTimer();
       state.readyReported = true;
     } else if (!isMinimalRouteKind(routeKind)) {
       shouldActivate = false;
       reason = "disallowedRoute";
-      state.confirmedActive = false;
-      state.provisionalUntil = 0;
-      clearProvisionalTimer();
       state.readyReported = true;
     } else if (!hasPrimary || !loggedIn) {
-      // If previously confirmed active, grant a brief SPA transition grace before dropping data-xmin.
-      if (state.confirmedActive && state.provisionalUntil === 0 && trigger !== "provisional-expiry") {
-        state.provisionalUntil = now + SPA_GRACE_MS;
-      }
-      if (now < state.provisionalUntil) {
-        shouldActivate = true;
-        reason = "pending";
-        scheduleProvisionalExpiry();
-      } else {
-        shouldActivate = false;
-        reason = !hasPrimary ? "missingPrimaryColumn" : "notLoggedIn";
-        state.confirmedActive = false;
-        state.provisionalUntil = 0;
-        clearProvisionalTimer();
-        state.readyReported = true;
-      }
+      // X is still starting or changing pages. Keep the user's hiding in place until there is a real
+      // reason to drop it (Minimal turned off, sign-in or challenge, signed out, or a non-minimal page),
+      // so hidden panels never show while a slow page loads. The app keeps the page covered meanwhile.
+      shouldActivate = true;
+      reason = "pending";
     } else {
       // Confirmed active minimal route with primaryColumn and logged-in marker.
-      state.provisionalUntil = 0;
-      clearProvisionalTimer();
-      state.confirmedActive = true;
       if (routeKind !== "home" || tweetCount > 0) {
         state.readyReported = true;
       }
@@ -658,9 +604,7 @@
 
     // Case A: Returning via SPA from a non-minimal route (e.g. /settings -> /home) where data-xmin is still off.
     if (root.dataset.xmin !== "on") {
-      const primaryColumn = document.querySelector('[data-testid="primaryColumn"]');
-      if (!primaryColumn) return false;
-      if (hasSignedOutMarker() || !hasLoggedInMarker() || hasChallengeOrPasswordDOM(getActiveDialogs())) {
+      if (hasSignedOutMarker() || hasChallengeOrPasswordDOM(getActiveDialogs())) {
         return false;
       }
       // Runs synchronously in the MutationObserver microtask BEFORE WebKit paints the new route.
@@ -780,7 +724,7 @@
         return;
       }
 
-      // Drop provisional or active minimal hiding synchronously before paint if login/password/challenge appears.
+      // Drop minimal hiding synchronously before paint if login/password/challenge appears.
       const root = document.documentElement;
       if (
         root &&
@@ -1000,9 +944,6 @@
       if (typeof config?.layoutCSS === "string" && config.layoutCSS.length > 0) {
         state.layoutCSS = config.layoutCSS;
       }
-      if (typeof config?.provisionalMaxMs === "number" && config.provisionalMaxMs >= 0) {
-        state.provisionalMaxMs = config.provisionalMaxMs;
-      }
       if (typeof config?.photoViewer === "boolean") {
         state.photoViewer = config.photoViewer;
       }
@@ -1054,14 +995,26 @@
       } catch (_err) {
         return false;
       }
-      for (let waited = 0; waited < 3000; waited += 100) {
+      // X's router has taken the page once its old sections leave or new ones appear. If it has not
+      // started within a moment, the caller does a full load instead. Once it has, wait as long as the
+      // network needs (a slow connection must not turn one page change into a second, full load).
+      // Measured in real time: timers in a page out of sight can run late.
+      const startedAt = performance.now();
+      let started = false;
+      while (performance.now() - startedAt < 60000) {
         await new Promise((resolve) => setTimeout(resolve, 100));
         const column = document.querySelector('[data-testid="primaryColumn"]');
         if (column && Array.from(column.querySelectorAll("section")).some((section) => !before.has(section))) {
           return window.location.pathname === target.pathname;
         }
+        if (!column || Array.from(before).some((section) => !section.isConnected)) {
+          started = true;
+        }
+        if (!started && performance.now() - startedAt >= 1500) {
+          return false;
+        }
       }
-      return false;
+      return started;
     },
     navigateInApp(path) {
       if (classifyLocation() === "auth" || hasSignedOutMarker() || !hasLoggedInMarker()) return false;
@@ -1096,13 +1049,10 @@
     if (typeof cfg.minimalEnabled === "boolean") state.minimalEnabled = cfg.minimalEnabled;
     if (typeof cfg.hideComposer === "boolean") state.hideComposer = cfg.hideComposer;
     if (typeof cfg.layoutCSS === "string") state.layoutCSS = cfg.layoutCSS;
-    if (typeof cfg.provisionalMaxMs === "number" && cfg.provisionalMaxMs >= 0) {
-      state.provisionalMaxMs = cfg.provisionalMaxMs;
-    }
     if (typeof cfg.photoViewer === "boolean") state.photoViewer = cfg.photoViewer;
   }
 
-  // Apply provisional hiding & layout sheet immediately at document-start before first paint.
+  // Apply hiding & layout sheet immediately at document-start before first paint.
   applyEarlyProvisionalHide();
   startObserver();
   if (document.readyState === "loading") {

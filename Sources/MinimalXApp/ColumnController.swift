@@ -86,10 +86,11 @@ final class ColumnController: NSObject {
     private var startingTabs: Set<XPageSection> = []
     private(set) var activeTab: XPageSection
     private let sharedPages = SharedTabPages.shared
-    /// A copy's picture of its source page, shown until this column's own page is ready.
-    private var placeholderView: NSImageView?
     /// The preloaded page this column took over is still moving to its page through X's router.
     private var isMovingPreloadedPage = false
+    /// Shown over the column while the page on screen is not ready (`isWaiting`).
+    private let loadingSpinner = NSProgressIndicator()
+    private var spinnerShowGeneration = 0
 
     /// The engine of the tab on screen.
     var engine: MinimalXWebEngine? { tabEngines[activeTab] }
@@ -179,6 +180,50 @@ final class ColumnController: NSObject {
     private func isOnScreen(_ candidate: MinimalXWebEngine) -> Bool {
         tabEngines[activeTab] === candidate
     }
+
+    /// A page stays out of sight until it is ready: behind its loading cover, or (for a preloaded page
+    /// this column took over) until X's router has shown the page this column asked for.
+    private func isWaiting(_ candidate: MinimalXWebEngine) -> Bool {
+        candidate.isContentCovered || (isMovingPreloadedPage && tabEngines[.home] === candidate)
+    }
+
+    /// The page on screen is still loading or not ready to show.
+    var isPageLoading: Bool {
+        guard let engine else { return !isTornDown }
+        return engine.isLoading || isWaiting(engine)
+    }
+
+    private func pageAlpha(_ candidate: MinimalXWebEngine) -> CGFloat {
+        isWaiting(candidate) ? 0 : 1
+    }
+
+    /// Shows the spinner while the page on screen is not ready (after a short delay, so a page that is
+    /// ready at once never flashes it), and hides it when the page appears.
+    private func updateLoadingSpinner() {
+        let waiting: Bool
+        if isTornDown || !errorPlaceholder.isHidden {
+            waiting = false
+        } else if let engine {
+            waiting = isWaiting(engine)
+        } else {
+            waiting = true
+        }
+        spinnerShowGeneration += 1
+        guard waiting else {
+            loadingSpinner.stopAnimation(nil)
+            return
+        }
+        guard loadingSpinner.isHidden else { return }
+        let generation = spinnerShowGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.spinnerDelay) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.spinnerShowGeneration == generation else { return }
+                self.loadingSpinner.startAnimation(nil)
+            }
+        }
+    }
+
+    private static let spinnerDelay: TimeInterval = 0.3
 
     // MARK: - Chrome Updates From the Window
 
@@ -299,10 +344,11 @@ final class ColumnController: NSObject {
         if let home = tabEngines[.home] {
             home.webView.isHidden = false
             home.webView.layer?.zPosition = 1
-            home.webView.alphaValue = home.isContentCovered ? 0 : 1
+            home.webView.alphaValue = pageAlpha(home)
         } else {
             startEngine(for: .home, initial: false)
         }
+        updateLoadingSpinner()
         refreshVisibleChrome()
     }
 
@@ -332,7 +378,8 @@ final class ColumnController: NSObject {
         let animate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion && view.window != nil
         let incoming = next?.webView
         let outgoing = previous?.webView
-        let incomingAlpha: CGFloat = (next?.isContentCovered ?? true) ? 0 : 1
+        let incomingAlpha: CGFloat = next.map(pageAlpha) ?? 0
+        updateLoadingSpinner()
 
         incoming?.layer?.zPosition = 1
         outgoing?.layer?.zPosition = 0
@@ -353,7 +400,7 @@ final class ColumnController: NSObject {
                 guard let self, let previous, !self.isOnScreen(previous),
                       previous.webView.superview === self.webContainer else { return }
                 previous.webView.isHidden = true
-                previous.webView.alphaValue = previous.isContentCovered ? 0 : 1
+                previous.webView.alphaValue = self.pageAlpha(previous)
             }
         })
     }
@@ -734,6 +781,7 @@ final class ColumnController: NSObject {
                 Self.logger.error("Failed to start MinimalX engine: \(error.localizedDescription, privacy: .public)")
                 self.errorPlaceholder.stringValue = "Minimal X could not start: \(error.localizedDescription)"
                 self.errorPlaceholder.isHidden = false
+                self.updateLoadingSpinner()
                 self.bannerView.apply(state: .resourceWarning(error.localizedDescription))
             }
         }
@@ -784,71 +832,17 @@ final class ColumnController: NSObject {
         }
         engine.webView.isInspectable = preferences.webInspectorEnabled
         guard !XURLPolicy.isHomeFeed(url: page) else { return }
+        // Keep the Home page out of sight while it moves, so the column goes from its spinner
+        // straight to the page it asked for.
         isMovingPreloadedPage = true
-        Task { [weak self] in
-            await engine.showLoadedPage(page)
-            self?.isMovingPreloadedPage = false
-            self?.removePlaceholderIfReady()
+        engine.webView.alphaValue = 0
+        updateLoadingSpinner()
+        Task { [weak self, weak engine] in
+            await engine?.showLoadedPage(page)
+            guard let self else { return }
+            self.isMovingPreloadedPage = false
+            if let engine { self.showPageIfReady(engine) }
         }
-    }
-
-    // MARK: - Copy placeholder
-
-    /// A picture of this column's page, for a copy to show while its own page gets ready.
-    func snapshotOfPage(_ completion: @escaping @MainActor (NSImage?) -> Void) {
-        guard let webView = engine?.webView, !webView.isHidden, webView.bounds.width > 0 else {
-            completion(nil)
-            return
-        }
-        webView.takeSnapshot(with: nil) { image, _ in
-            MainActor.assumeIsolated { completion(image) }
-        }
-    }
-
-    /// Covers the page with `image` (a copy's source page) until the page is revealed and in place.
-    func showPlaceholderWhileLoading(_ image: NSImage) {
-        guard isWaitingForPage, placeholderView == nil else { return }
-        let imageView = NSImageView(image: image)
-        imageView.imageScaling = .scaleNone
-        imageView.imageAlignment = .alignTopLeft
-        imageView.wantsLayer = true
-        imageView.layer?.zPosition = 2
-        imageView.translatesAutoresizingMaskIntoConstraints = false
-        webContainer.addSubview(imageView)
-        NSLayoutConstraint.activate([
-            imageView.leadingAnchor.constraint(equalTo: webContainer.leadingAnchor),
-            imageView.trailingAnchor.constraint(equalTo: webContainer.trailingAnchor),
-            imageView.topAnchor.constraint(equalTo: webContainer.topAnchor),
-            imageView.bottomAnchor.constraint(equalTo: webContainer.bottomAnchor),
-        ])
-        placeholderView = imageView
-        // Never longer than this, even when X is very slow: a live page beats a still picture.
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.placeholderLimit) { [weak self] in
-            MainActor.assumeIsolated { self?.removePlaceholder() }
-        }
-    }
-
-    private static let placeholderLimit: TimeInterval = 12
-
-    private var isWaitingForPage: Bool {
-        guard let engine else { return true }
-        return engine.isContentCovered || isMovingPreloadedPage
-    }
-
-    private func removePlaceholderIfReady() {
-        guard placeholderView != nil, !isWaitingForPage else { return }
-        removePlaceholder()
-    }
-
-    private func removePlaceholder() {
-        guard let placeholder = placeholderView else { return }
-        placeholderView = nil
-        NSAnimationContext.runAnimationGroup({ context in
-            context.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.15
-            placeholder.animator().alphaValue = 0
-        }, completionHandler: {
-            MainActor.assumeIsolated { placeholder.removeFromSuperview() }
-        })
     }
 
     /// A new tab follows the column's current Minimal / Full X choice.
@@ -887,7 +881,7 @@ final class ColumnController: NSObject {
             webView.removeFromSuperview()
         }
         webView.translatesAutoresizingMaskIntoConstraints = false
-        webView.alphaValue = created.isContentCovered ? 0 : 1
+        webView.alphaValue = pageAlpha(created)
         webView.isHidden = !isOnScreen(created)
         created.applyAppearance(isDark: isResolvedDark, themeColor: created.pageThemeColor)
         webContainer.addSubview(webView, positioned: .below, relativeTo: pullIndicatorView)
@@ -971,6 +965,7 @@ final class ColumnController: NSObject {
         }
         if isOnScreen(created) {
             refreshVisibleChrome()
+            updateLoadingSpinner()
         }
     }
 
@@ -980,17 +975,13 @@ final class ColumnController: NSObject {
 
     private func handleRevealChange(of tabEngine: MinimalXWebEngine, covered: Bool, reason: String) {
         let webView = tabEngine.webView
-        if !covered, isOnScreen(tabEngine) {
-            DispatchQueue.main.async { [weak self] in
-                MainActor.assumeIsolated { self?.removePlaceholderIfReady() }
-            }
-        }
         if covered {
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0
                 webView.animator().alphaValue = 0
             }
             webView.alphaValue = 0
+            if isOnScreen(tabEngine) { updateLoadingSpinner() }
             return
         }
 
@@ -1006,7 +997,16 @@ final class ColumnController: NSObject {
                 "Reveal reason=\(reason, privacy: .public) minimalActive=\(pageState?.minimalActive ?? false) composerHidden=\(pageState?.composerHidden ?? false) postBtn=\(pageState?.composerIncludesPostButton ?? false) tweets=\(pageState?.tweetCount ?? 0)"
             )
         }
-        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || !isOnScreen(tabEngine) {
+        showPageIfReady(tabEngine)
+    }
+
+    /// Fades a page in once it is ready, and settles the spinner.
+    private func showPageIfReady(_ tabEngine: MinimalXWebEngine) {
+        let webView = tabEngine.webView
+        let onScreen = isOnScreen(tabEngine)
+        if onScreen { updateLoadingSpinner() }
+        guard !isWaiting(tabEngine), webView.alphaValue < 1 else { return }
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || !onScreen {
             webView.alphaValue = 1
         } else {
             NSAnimationContext.runAnimationGroup { ctx in
@@ -1053,9 +1053,18 @@ final class ColumnController: NSObject {
         divider.fillColor = .separatorColor
         divider.translatesAutoresizingMaskIntoConstraints = false
 
+        loadingSpinner.style = .spinning
+        loadingSpinner.controlSize = .regular
+        loadingSpinner.isDisplayedWhenStopped = false
+        loadingSpinner.translatesAutoresizingMaskIntoConstraints = false
+        loadingSpinner.wantsLayer = true
+        loadingSpinner.layer?.zPosition = 3
+        loadingSpinner.setAccessibilityLabel("Loading")
+
         webContainer.addSubview(errorPlaceholder)
         webContainer.addSubview(pullIndicatorView)
         webContainer.addSubview(progressHairlineView)
+        webContainer.addSubview(loadingSpinner)
         view.addSubview(barView)
         view.addSubview(bannerView)
         view.addSubview(webContainer)
@@ -1129,12 +1138,16 @@ final class ColumnController: NSObject {
             pullIndicatorView.widthAnchor.constraint(equalToConstant: 28),
             pullIndicatorView.heightAnchor.constraint(equalToConstant: 28),
 
+            loadingSpinner.centerXAnchor.constraint(equalTo: webContainer.centerXAnchor),
+            loadingSpinner.centerYAnchor.constraint(equalTo: webContainer.centerYAnchor),
+
             errorPlaceholder.centerXAnchor.constraint(equalTo: webContainer.centerXAnchor),
             errorPlaceholder.centerYAnchor.constraint(equalTo: webContainer.centerYAnchor),
             errorPlaceholder.leadingAnchor.constraint(greaterThanOrEqualTo: webContainer.leadingAnchor, constant: 24),
             errorPlaceholder.trailingAnchor.constraint(lessThanOrEqualTo: webContainer.trailingAnchor, constant: -24),
         ])
         syncToggleButtons()
+        updateLoadingSpinner()
     }
 
     private func makeBarButton(

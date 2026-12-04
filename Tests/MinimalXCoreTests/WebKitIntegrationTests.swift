@@ -1218,9 +1218,9 @@ struct WebKitIntegrationTests {
         #expect(fullXProbe["domReadyBannerDisplay"] as? String != "none")
     }
 
-    @Test("Provisional hiding expires on unhydrated skeleton and drops immediately on signed-out markers")
-    func provisionalExpiryAndImmediateNegativeDrop() async throws {
-        // 1. Short provisional window expires cleanly to missingPrimaryColumn without DOM mutations.
+    @Test("Hiding stays on while X is still starting and drops immediately on signed-out markers")
+    func hidingStaysWhileStartingAndDropsOnNegativeMarkers() async throws {
+        // 1. An unhydrated /home keeps hiding on (no expiry), however long X takes to start.
         let shortHarness = try await FixtureHarness(
             options: MinimalXEngineOptions(
                 initialMinimalModeEnabled: true,
@@ -1228,8 +1228,7 @@ struct WebKitIntegrationTests {
                 healthCheckDelaySeconds: 0,
                 isInspectable: false,
                 presentPopupWindows: false,
-                ruleListIdentifier: "local.minimalx.provshort.\(UUID().uuidString)",
-                provisionalMaxMs: 250
+                ruleListIdentifier: "local.minimalx.provshort.\(UUID().uuidString)"
             )
         )
         defer { shortHarness.cleanup() }
@@ -1240,12 +1239,12 @@ struct WebKitIntegrationTests {
         </body></html>
         """
         try await shortHarness.loadFixture(html: skeletonHTML, url: "https://x.com/home")
-        try await shortHarness.waitUntil(timeoutSeconds: 2.0) {
-            shortHarness.engine.lastPageState?.minimalActive == false
-                && shortHarness.engine.lastPageState?.reason == .missingPrimaryColumn
-        }
+        try await Task.sleep(nanoseconds: 3_500_000_000)
+        let stillPending = try #require(await shortHarness.engine.evaluateMinimalBridge(trigger: "test"))
+        #expect(stillPending.minimalActive == true)
+        #expect(stillPending.reason == .pending)
 
-        // 2. Long provisional window drops IMMEDIATELY in the observer microtask (before paint)
+        // 2. Hiding drops IMMEDIATELY in the observer microtask (before paint)
         //    when a signed-out login button, password field, or challenge iframe mounts.
         let longHarness = try await FixtureHarness(
             options: MinimalXEngineOptions(
@@ -1254,8 +1253,7 @@ struct WebKitIntegrationTests {
                 healthCheckDelaySeconds: 0,
                 isInspectable: false,
                 presentPopupWindows: false,
-                ruleListIdentifier: "local.minimalx.provlong.\(UUID().uuidString)",
-                provisionalMaxMs: 5000
+                ruleListIdentifier: "local.minimalx.provlong.\(UUID().uuidString)"
             )
         )
         defer { longHarness.cleanup() }
@@ -1547,7 +1545,7 @@ struct WebKitIntegrationTests {
         #expect(burstCount >= 1 && burstCount <= 2, "Expected <= 2 burst evaluations without composer, got \(burstCount)")
     }
 
-    @Test("RevealGate coordinates cold load, reload re-arming, stale docId filtering, auth reveal, and commit cap in WebKit")
+    @Test("RevealGate coordinates cold load, reload re-arming, stale docId filtering, auth reveal, and slow pages in WebKit")
     func revealGateEndToEndInWebKit() async throws {
         let harness = try await FixtureHarness(
             options: MinimalXEngineOptions(
@@ -1557,9 +1555,7 @@ struct WebKitIntegrationTests {
                 isInspectable: false,
                 presentPopupWindows: false,
                 ruleListIdentifier: "local.minimalx.reveal.\(UUID().uuidString)",
-                provisionalMaxMs: 3000,
-                revealCapAfterCommit: 0.6,
-                revealAbsoluteCap: 3.0,
+                revealStallSeconds: 0.6,
                 revealComposerGrace: 0.25,
                 startCovered: true
             )
@@ -1658,7 +1654,8 @@ struct WebKitIntegrationTests {
         }
         #expect(harness.engine.revealGate.lastRevealReason == "nonMinimalRoute" || harness.engine.revealGate.lastRevealReason == "definite-disallowedRoute")
 
-        // 4. Commit cap reveals cleanly when /home hydrates primaryColumn without composer or tweets.
+        // 4. A slow /home that already follows the user's settings (primaryColumn, no composer or tweets
+        //    yet) shows once the stall check runs; it is never uncovered by a bare timer.
         let stalledHomeHTML = """
         <!doctype html><html><head>\(Self.strictCSPMeta)</head><body>
           <header role="banner"><button data-testid="SideNav_AccountSwitcher_Button">Me</button></header>
@@ -1673,9 +1670,21 @@ struct WebKitIntegrationTests {
         harness.engine.beginCoveredNavigation()
         harness.engine.webView.loadHTMLString(stalledHomeHTML, baseURL: homeURL)
         try await harness.waitUntil(timeoutSeconds: 3.0) {
-            !harness.engine.isContentCovered && harness.engine.revealGate.lastRevealReason == "commitCap"
+            !harness.engine.isContentCovered && harness.engine.revealGate.lastRevealReason == "slowButReady"
         }
         #expect(harness.engine.isContentCovered == false)
+
+        // 4b. A page that is still starting stays covered past the stall check and offers Full X instead.
+        harness.engine.beginCoveredNavigation()
+        harness.engine.webView.loadHTMLString(skeletonHTML, baseURL: homeURL)
+        try await harness.waitUntil(timeoutSeconds: 3.0) {
+            if case .layoutDriftOffer = harness.engine.bannerState { return true }
+            return false
+        }
+        #expect(harness.engine.isContentCovered == true)
+        harness.engine.webView.loadHTMLString(stalledHomeHTML, baseURL: homeURL)
+        try await harness.waitUntil(timeoutSeconds: 3.0) { !harness.engine.isContentCovered }
+        #expect(harness.engine.bannerState == .none)
 
         // 5. Switching to Full X during an armed reload disarms the gate so didCommit never covers Full X.
         var coveredDuringFullXLoad = false
@@ -2188,6 +2197,51 @@ struct WebKitIntegrationTests {
             arguments: [:], in: nil, contentWorld: .defaultClient
         ) as? Bool
         #expect(refused == false)
+    }
+
+    @Test("A router move that X has started waits for a slow page instead of reloading; one X ignores gives up quickly")
+    func routerMoveWaitsForSlowPagesOnly() async throws {
+        let harness = try await FixtureHarness()
+        defer { harness.cleanup() }
+        let fixture = Self.loggedInHomeHTML().replacingOccurrences(
+            of: "<div role=\"tablist\" id=\"home-tabs\">",
+            with: "<section id=\"old-feed\"></section><div role=\"tablist\" id=\"home-tabs\">"
+        )
+        try await harness.loadFixture(html: fixture, url: "https://x.com/home")
+
+        // Slow X: the old page leaves at once and the new one renders after 3.5 s. The old 3 s limit
+        // abandoned such a move for a second, full load.
+        _ = try await harness.engine.webView.callAsyncJavaScript(#"""
+        window.__sameDocument = true;
+        window.addEventListener('popstate', () => {
+          document.getElementById('old-feed')?.remove();
+          setTimeout(() => {
+            const section = document.createElement('section');
+            section.id = 'slow-routed';
+            document.querySelector('[data-testid="primaryColumn"]').appendChild(section);
+          }, 3500);
+        }, { once: true });
+        """#, arguments: [:], in: nil, contentWorld: .page)
+        let slow = try await harness.engine.webView.callAsyncJavaScript(
+            "return await globalThis.__minimalXBridge.navigateToPage('https://x.com/jack/status/21');",
+            arguments: [:], in: nil, contentWorld: .defaultClient
+        ) as? Bool
+        #expect(slow == true)
+        let probe = try await harness.engine.webView.callAsyncJavaScript(
+            "return { same: window.__sameDocument === true, routed: !!document.getElementById('slow-routed') };",
+            arguments: [:], in: nil, contentWorld: .page
+        ) as? [String: Any]
+        #expect(probe?["same"] as? Bool == true)
+        #expect(probe?["routed"] as? Bool == true)
+
+        // X ignores the move: nothing changes, so the bridge gives up within about 1.5 s.
+        let started = Date()
+        let ignored = try await harness.engine.webView.callAsyncJavaScript(
+            "return await globalThis.__minimalXBridge.navigateToPage('https://x.com/jack/status/22');",
+            arguments: [:], in: nil, contentWorld: .defaultClient
+        ) as? Bool
+        #expect(ignored == false)
+        #expect(Date().timeIntervalSince(started) < 2.5)
     }
 
     @Test("A page title change (X's unread count) notifies the app and yields the toolbar badge text")

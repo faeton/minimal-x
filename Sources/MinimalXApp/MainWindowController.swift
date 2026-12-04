@@ -215,6 +215,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     var hostWindow: NSWindow? { window }
     var columnCount: Int { columns.count }
     var canAddColumn: Bool { columns.count < MinimalXColumnLayout.maxColumnsPerWindow }
+    var isAnyColumnLoading: Bool { columns.contains { $0.isPageLoading } }
     var appearanceSetting: MinimalXAppearance { preferences.appearance }
 
     private func appendColumn(_ column: ColumnController) {
@@ -223,25 +224,16 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         column.view.heightAnchor.constraint(equalTo: columnsStack.heightAnchor).isActive = true
     }
 
-    /// Adds a copy of `source`'s page beside it.
-    /// The copy shows a picture of the source page at once and swaps in its own live page (the
-    /// preloaded one when ready) as soon as that shows the same page. WebKit cannot clone a running page.
+    /// Adds a copy of `source`'s page beside it. The new column shows a spinner until its own live
+    /// page is ready (the preloaded one when there is one), never a picture of the source.
     private func insertCopy(of source: ColumnController, left: Bool) {
-        let page = XPageSection.pageForCopy(of: source.pageForCopy)
-        guard canAddColumn, source.currentURL?.path == page.path else {
-            insertColumn(beside: source, left: left, page: page)
-            return
-        }
-        source.snapshotOfPage { [weak self, weak source] image in
-            guard let self, let source, self.columns.contains(where: { $0 === source }) else { return }
-            self.insertColumn(beside: source, left: left, page: page, placeholder: image)
-        }
+        insertColumn(beside: source, left: left, page: XPageSection.pageForCopy(of: source.pageForCopy))
     }
 
     /// Adds a column showing `page` beside `source`. While columns fit on screen the window widens by
     /// one column; beyond that the window keeps its width and the new column scrolls into view.
     /// Blocked (beep) when the window already holds the maximum number of columns.
-    private func insertColumn(beside source: ColumnController, left: Bool, page: URL, placeholder: NSImage? = nil) {
+    private func insertColumn(beside source: ColumnController, left: Bool, page: URL) {
         guard canAddColumn, let window, let sourceIndex = columns.firstIndex(where: { $0 === source }) else {
             NSSound.beep()
             Self.logger.notice("Column add blocked; columns=\(self.columns.count)")
@@ -249,7 +241,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         }
         let index = MinimalXColumnLayout.insertionIndex(copying: sourceIndex, left: left)
         let column = makeColumn(showing: page)
-        if let placeholder { column.showPlaceholderWhileLoading(placeholder) }
         let visibleBefore = visibleColumnCount
         let offsetBefore = scrollOffset
         let firstShownBefore = MinimalXColumnLayout.leadingColumnIndex(offset: offsetBefore, count: columns.count)

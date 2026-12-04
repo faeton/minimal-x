@@ -172,7 +172,7 @@ struct RevealGateTests {
     @Test("Reload arms until didCommit, ignores stale documentID, and reveals on new document ready")
     @MainActor
     func reloadAndStaleDocumentFiltering() {
-        let gate = RevealGate(startCovered: true, capAfterCommit: 5.0, absoluteCap: 10.0, composerGrace: 0.25)
+        let gate = RevealGate(startCovered: true, stallAfterCommit: 5.0, composerGrace: 0.25)
         defer { gate.cancelTimers() }
 
         var events: [(Bool, String)] = []
@@ -243,7 +243,7 @@ struct RevealGateTests {
     @Test("Overlapping reloads reject late active messages from every superseded document")
     @MainActor
     func overlappingReloadsIgnoreAllStaleDocumentIDs() {
-        let gate = RevealGate(startCovered: true, capAfterCommit: 5.0, absoluteCap: 10.0, composerGrace: 0.25)
+        let gate = RevealGate(startCovered: true, stallAfterCommit: 5.0, composerGrace: 0.25)
         defer { gate.cancelTimers() }
 
         let homeURL = URL(string: "https://x.com/home")!
@@ -334,7 +334,7 @@ struct RevealGateTests {
         let homeURL = URL(string: "https://x.com/home")!
 
         // Case 1: Tweets arrive without composer -> reveals after grace timer.
-        let gate1 = RevealGate(startCovered: true, capAfterCommit: 5.0, absoluteCap: 10.0, composerGrace: 0.08)
+        let gate1 = RevealGate(startCovered: true, stallAfterCommit: 5.0, composerGrace: 0.08)
         defer { gate1.cancelTimers() }
         gate1.startColdLoad()
         gate1.handleDidCommit()
@@ -353,7 +353,7 @@ struct RevealGateTests {
         #expect(gate1.lastRevealReason == "composerGrace")
 
         // Case 2: Composer hides before grace expires -> reveals immediately as homeReady.
-        let gate2 = RevealGate(startCovered: true, capAfterCommit: 5.0, absoluteCap: 10.0, composerGrace: 0.4)
+        let gate2 = RevealGate(startCovered: true, stallAfterCommit: 5.0, composerGrace: 0.4)
         defer { gate2.cancelTimers() }
         gate2.startColdLoad()
         gate2.handleDidCommit()
@@ -377,43 +377,53 @@ struct RevealGateTests {
         #expect(gate2.lastRevealReason == "homeReady")
     }
 
-    @Test("Commit cap, absolute cap, and generation cancellation prevent stuck curtains")
+    @Test("A slow page is never revealed on a timer: the stall check fires once per load and a newer commit restarts it")
     @MainActor
-    func safetyCapsAndGenerationCancellation() async {
-        // 1. Commit cap fires when no ready state arrives after commit.
-        let commitGate = RevealGate(startCovered: true, capAfterCommit: 0.08, absoluteCap: 5.0, composerGrace: 0.25)
-        defer { commitGate.cancelTimers() }
-        commitGate.startColdLoad()
-        commitGate.handleDidCommit()
-        #expect(commitGate.isContentCovered == true)
+    func stallCheckNeverRevealsOnItsOwn() async {
+        // 1. After commit with no ready state, the gate stays covered and asks the app once.
+        let gate = RevealGate(startCovered: true, stallAfterCommit: 0.08, composerGrace: 0.25)
+        defer { gate.cancelTimers() }
+        var stallCount = 0
+        gate.onStall = { stallCount += 1 }
+        gate.startColdLoad()
+        gate.handleDidCommit()
+        await Self.waitUntil { stallCount == 1 }
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        #expect(stallCount == 1)
+        #expect(gate.isContentCovered == true)
 
-        await Self.waitUntil { !commitGate.isContentCovered }
-        #expect(commitGate.isContentCovered == false)
-        #expect(commitGate.lastRevealReason == "commitCap")
+        // 2. A load that never commits is not given up on by a timer either.
+        let uncommitted = RevealGate(startCovered: true, stallAfterCommit: 0.08, composerGrace: 0.25)
+        defer { uncommitted.cancelTimers() }
+        var uncommittedStalls = 0
+        uncommitted.onStall = { uncommittedStalls += 1 }
+        uncommitted.startColdLoad()
+        try? await Task.sleep(nanoseconds: 250_000_000)
+        #expect(uncommitted.isContentCovered == true)
+        #expect(uncommittedStalls == 0)
 
-        // 2. Absolute cap fires if commit never arrives (e.g., hung network).
-        let absGate = RevealGate(startCovered: true, capAfterCommit: 5.0, absoluteCap: 0.08, composerGrace: 0.25)
-        defer { absGate.cancelTimers() }
-        absGate.startColdLoad()
-        #expect(absGate.isContentCovered == true)
-
-        await Self.waitUntil { !absGate.isContentCovered }
-        #expect(absGate.isContentCovered == false)
-        #expect(absGate.lastRevealReason == "absoluteCap")
-
-        // 3. Starting a newer load cancels earlier timers so an old commit cap cannot reveal a fresh load.
-        let genGate = RevealGate(startCovered: true, capAfterCommit: 0.18, absoluteCap: 5.0, composerGrace: 0.25)
+        // 3. A newer commit restarts the clock, and a reveal cancels the pending check.
+        let genGate = RevealGate(startCovered: true, stallAfterCommit: 0.18, composerGrace: 0.25)
         defer { genGate.cancelTimers() }
+        var genStalls = 0
+        genGate.onStall = { genStalls += 1 }
         genGate.startColdLoad()
         genGate.handleDidCommit()
         try? await Task.sleep(nanoseconds: 80_000_000)
-        // Newer commit resets the 180ms clock.
         genGate.handleDidCommit()
         try? await Task.sleep(nanoseconds: 120_000_000)
-        // 200ms since first commit, only 120ms since second commit -> must still be covered!
+        #expect(genStalls == 0)
+        await Self.waitUntil { genStalls == 1 }
         #expect(genGate.isContentCovered == true)
-        await Self.waitUntil { !genGate.isContentCovered }
-        #expect(genGate.isContentCovered == false)
-        #expect(genGate.lastRevealReason == "commitCap")
+
+        let revealed = RevealGate(startCovered: true, stallAfterCommit: 0.08, composerGrace: 0.25)
+        defer { revealed.cancelTimers() }
+        var revealedStalls = 0
+        revealed.onStall = { revealedStalls += 1 }
+        revealed.startColdLoad()
+        revealed.handleDidCommit()
+        revealed.revealImmediately(reason: "homeReady")
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        #expect(revealedStalls == 0)
     }
 }

@@ -42,8 +42,19 @@ final class WarmColumnPage {
                 guard let self else { return }
                 self.isScheduled = false
                 guard let column, self.spare == nil, !self.isCreating else { return }
+                // On a slow connection the spare would take bandwidth from the page the user waits for.
+                if Self.isAnyVisiblePageLoading {
+                    self.prepareSoon(from: column)
+                    return
+                }
                 self.start(from: column)
             }
+        }
+    }
+
+    private static var isAnyVisiblePageLoading: Bool {
+        NSApp.windows.contains { window in
+            window.isVisible && (window.windowController as? MainWindowController)?.isAnyColumnLoading == true
         }
     }
 

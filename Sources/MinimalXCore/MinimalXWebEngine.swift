@@ -11,9 +11,9 @@ public struct MinimalXEngineOptions: Sendable {
     public var isInspectable: Bool
     public var presentPopupWindows: Bool
     public var ruleListIdentifier: String
-    public var provisionalMaxMs: Int
-    public var revealCapAfterCommit: TimeInterval
-    public var revealAbsoluteCap: TimeInterval
+    /// Seconds a covered page may take after commit before the app offers Full X and Reload
+    /// (or reveals it when it already follows the user's settings). The page is never uncovered on a timer.
+    public var revealStallSeconds: TimeInterval
     public var revealComposerGrace: TimeInterval
     public var startCovered: Bool
     public var autoRestoreMinimalAfterLogin: Bool
@@ -29,9 +29,7 @@ public struct MinimalXEngineOptions: Sendable {
         isInspectable: Bool = false,
         presentPopupWindows: Bool = true,
         ruleListIdentifier: String = "local.minimalx.rules.v1",
-        provisionalMaxMs: Int = 3000,
-        revealCapAfterCommit: TimeInterval = 2.5,
-        revealAbsoluteCap: TimeInterval = 4.0,
+        revealStallSeconds: TimeInterval = 12.0,
         revealComposerGrace: TimeInterval = 0.25,
         startCovered: Bool = true,
         autoRestoreMinimalAfterLogin: Bool = true,
@@ -44,9 +42,7 @@ public struct MinimalXEngineOptions: Sendable {
         self.isInspectable = isInspectable
         self.presentPopupWindows = presentPopupWindows
         self.ruleListIdentifier = ruleListIdentifier
-        self.provisionalMaxMs = provisionalMaxMs
-        self.revealCapAfterCommit = revealCapAfterCommit
-        self.revealAbsoluteCap = revealAbsoluteCap
+        self.revealStallSeconds = revealStallSeconds
         self.revealComposerGrace = revealComposerGrace
         self.startCovered = startCovered
         self.autoRestoreMinimalAfterLogin = autoRestoreMinimalAfterLogin
@@ -125,6 +121,8 @@ public final class MinimalXWebEngine: NSObject {
     private var stallWatchdogTask: Task<Void, Never>?
     /// URL already retried once after X stalled on its splash; a second stall shows a banner instead.
     private var stallRetriedURL: String?
+    /// The banner shown by `handleSlowCoveredPage`, cleared once the page reveals.
+    private var isShowingSlowLoadBanner = false
     /// Performs the cache-bypassing recovery reload (tests replace it to avoid network loads).
     var stallReloadHandler: ((WKWebView) -> Void) = { webView in
         webView.reloadFromOrigin()
@@ -187,7 +185,6 @@ public final class MinimalXWebEngine: NSObject {
             minimalEnabled: options.initialMinimalModeEnabled && ruleListInstalled,
             hideComposer: options.initialHideInlineComposer,
             layoutCSS: assets.layoutCSS,
-            provisionalMaxMs: options.provisionalMaxMs,
             opensPhotosNatively: options.opensPhotosNatively
         )
         contentController.addUserScript(
@@ -269,7 +266,6 @@ public final class MinimalXWebEngine: NSObject {
             minimalEnabled: childOptions.initialMinimalModeEnabled && ruleListInstalled,
             hideComposer: childOptions.initialHideInlineComposer,
             layoutCSS: assets.layoutCSS,
-            provisionalMaxMs: childOptions.provisionalMaxMs,
             opensPhotosNatively: childOptions.opensPhotosNatively
         )
         childContentController.addUserScript(
@@ -334,8 +330,7 @@ public final class MinimalXWebEngine: NSObject {
         self.options = options
         self.revealGate = RevealGate(
             startCovered: options.startCovered,
-            capAfterCommit: options.revealCapAfterCommit,
-            absoluteCap: options.revealAbsoluteCap,
+            stallAfterCommit: options.revealStallSeconds,
             composerGrace: options.revealComposerGrace
         )
         self.isMinimalModeEnabled = options.initialMinimalModeEnabled && contentRuleListInstalled
@@ -348,10 +343,39 @@ public final class MinimalXWebEngine: NSObject {
             guard let self else { return }
             if !covered {
                 self.finishPullRefreshIndicator()
+                if self.isShowingSlowLoadBanner {
+                    self.isShowingSlowLoadBanner = false
+                    self.updateBanner(.none)
+                }
             }
             self.onRevealChange?(covered, reason)
             self.onStateChange?()
         }
+        self.revealGate.onStall = { [weak self] in
+            Task { [weak self] in
+                await self?.handleSlowCoveredPage()
+            }
+        }
+    }
+
+    /// The page is still covered well after it committed. A page that already follows the user's
+    /// settings (Minimal is on and the feed column is there) is just slow to fill in, so it shows now.
+    /// Anything else stays covered, with Full X and Reload offered in the banner above it.
+    private func handleSlowCoveredPage() async {
+        guard revealGate.isContentCovered else { return }
+        guard effectiveMinimalEnabled, XURLPolicy.isMinimalModeEligible(url: currentURL) else {
+            revealGate.revealImmediately(reason: "notMinimalPage")
+            return
+        }
+        let state = await evaluateMinimalBridge(trigger: "stall-reveal")
+        guard revealGate.isContentCovered else { return }
+        if let state, !revealGate.isStale(state), state.minimalActive, state.reason == .active {
+            revealGate.revealImmediately(reason: "slowButReady")
+            return
+        }
+        Self.logger.notice("Page still not ready after \(self.options.revealStallSeconds, privacy: .public)s; offering Full X")
+        isShowingSlowLoadBanner = true
+        updateBanner(.layoutDriftOffer("X is taking a long time to load this page."))
     }
 
     public func tearDown() {
@@ -495,6 +519,8 @@ public final class MinimalXWebEngine: NSObject {
         ) as? Bool
         Self.logger.notice("Loaded page moved via \(switched == true ? "X's router" : "full load", privacy: .public)")
         if switched != true {
+            // Someone is waiting for this page: cover now instead of keeping the old page in view until commit.
+            revealGate.startColdLoad()
             loadURL(url)
         }
     }
@@ -644,8 +670,7 @@ public final class MinimalXWebEngine: NSObject {
         let configLiteral = Self.jsonConfigObject(
             minimalEnabled: effectiveMinimalEnabled,
             hideComposer: effectiveHideComposer,
-            layoutCSS: assets.layoutCSS,
-            provisionalMaxMs: options.provisionalMaxMs
+            layoutCSS: assets.layoutCSS
         )
         let script = "globalThis.__minimalXBridge ? globalThis.__minimalXBridge.configure(\(configLiteral)) : null;"
         return await runBridgeScript(script)
@@ -756,7 +781,6 @@ public final class MinimalXWebEngine: NSObject {
             minimalEnabled: effectiveMinimalEnabled,
             hideComposer: effectiveHideComposer,
             layoutCSS: assets.layoutCSS,
-            provisionalMaxMs: options.provisionalMaxMs,
             opensPhotosNatively: options.opensPhotosNatively
         )
         contentController.addUserScript(
@@ -1079,14 +1103,12 @@ public final class MinimalXWebEngine: NSObject {
         minimalEnabled: Bool,
         hideComposer: Bool,
         layoutCSS: String,
-        provisionalMaxMs: Int,
         opensPhotosNatively: Bool
     ) -> String {
         let literal = jsonConfigObject(
             minimalEnabled: minimalEnabled,
             hideComposer: hideComposer,
-            layoutCSS: layoutCSS,
-            provisionalMaxMs: provisionalMaxMs
+            layoutCSS: layoutCSS
         )
         return "globalThis.__minimalXInitialConfig = \(literal); globalThis.__minimalXInitialConfig.photoViewer = \(opensPhotosNatively);"
     }
@@ -1094,18 +1116,16 @@ public final class MinimalXWebEngine: NSObject {
     private static func jsonConfigObject(
         minimalEnabled: Bool,
         hideComposer: Bool,
-        layoutCSS: String,
-        provisionalMaxMs: Int
+        layoutCSS: String
     ) -> String {
         let object: [String: Any] = [
             "minimalEnabled": minimalEnabled,
             "hideComposer": hideComposer,
             "layoutCSS": layoutCSS,
-            "provisionalMaxMs": provisionalMaxMs,
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: object, options: []),
               let json = String(data: data, encoding: .utf8) else {
-            return "{\"minimalEnabled\":false,\"hideComposer\":false,\"layoutCSS\":\"\",\"provisionalMaxMs\":0}"
+            return "{\"minimalEnabled\":false,\"hideComposer\":false,\"layoutCSS\":\"\"}"
         }
         return json
     }

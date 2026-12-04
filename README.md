@@ -4,6 +4,11 @@ A calm, native macOS reader for X (`x.com`) without browser clutter.
 
 Minimal X wraps the real X web app in a clean, dark-first window. It hides sidebars, trends, and upsells while keeping your "For You" and "Following" feeds, infinite scroll, and media playback intact.
 
+## What's New in 1.5.1
+
+- **New columns load honestly:** a new column shows a small spinner until its own page is ready, instead of a picture of the old column followed by a reload. Opening a post waits for a slow connection rather than starting over.
+- **No more flashing panels:** panels you turned off (sidebar, left navigation, drawers, the home composer) stay hidden from the first moment, however slow X is to load. A page appears only once it is ready; if X takes unusually long, the column offers **Switch to Full X** and **Reload**.
+
 ## What's New in 1.5.0
 
 - **Native Quick Look photo viewer:**
@@ -20,9 +25,7 @@ Minimal X wraps the real X web app in a clean, dark-first window. It hides sideb
   - With 5 columns open, the item becomes **Paste Link in This Panel** and opens the link in that column.
   - Minimal X never asks to become your default browser.
 - **Links:** Links to other websites always open in your browser. A `t.co` link is checked first and opens as a column when it leads back to X. Opening an X link in a new column when 5 are already open replaces the last column, or the one before it if you clicked in the last one.
-- **Faster new columns:**
-  - A hidden, already-loaded page is kept ready, so a new column appears without X starting up again.
-  - **New Column** (`⌘T`) shows its copy of the current page at once.
+- **Faster new columns:** A hidden, already-loaded page is kept ready, so a new column appears without X starting up again.
 - **Grok's "Edit image" button** opens Grok in your browser once and never opens a column.
 
 ## Features
