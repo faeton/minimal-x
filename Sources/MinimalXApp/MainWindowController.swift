@@ -628,6 +628,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     @objc func toggleWebInspector(_ sender: Any?) { activeColumn?.toggleWebInspector(sender) }
     @objc func openCurrentPageInSafari(_ sender: Any?) { activeColumn?.openCurrentPageInSafari(sender) }
     @objc func pasteLink(_ sender: Any?) { activeColumn?.pasteLink(sender) }
+    /// ⌘V reaches the window only when the page's focus is outside any text entry (the web view passes
+    /// `paste:` on): a copied X link then opens like Paste Link in New Panel.
+    @objc func paste(_ sender: Any?) { activeColumn?.pasteLink(sender) }
     @objc func zoomIn(_ sender: Any?) { activeColumn?.zoomIn() }
     @objc func zoomOut(_ sender: Any?) { activeColumn?.zoomOut() }
     @objc func resetZoom(_ sender: Any?) { activeColumn?.resetZoom() }
@@ -650,6 +653,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         if menuItem.action == #selector(newColumn(_:)) {
             return canAddColumn
+        }
+        if menuItem.action == #selector(paste(_:)) {
+            return activeColumn != nil && ColumnController.clipboardHasXLink
         }
         if menuItem.action == #selector(pasteLink(_:)) {
             menuItem.title = activeColumn?.pasteLinkTitle ?? "Paste Link in New Panel"

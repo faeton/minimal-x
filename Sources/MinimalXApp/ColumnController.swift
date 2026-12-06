@@ -544,11 +544,7 @@ final class ColumnController: NSObject {
     /// when the window already has the most columns. Links to other sites never open; a `t.co` link
     /// opens only when it leads to X.
     @objc func pasteLink(_ sender: Any?) {
-        let pasteboard = NSPasteboard.general
-        let text = [pasteboard.string(forType: .URL), pasteboard.string(forType: .string)]
-            .compactMap { $0 }
-            .joined(separator: "\n")
-        switch XURLPolicy.pastedLink(in: text) {
+        switch XURLPolicy.pastedLink(in: Self.clipboardText()) {
         case .page(let page):
             openPastedPage(page)
         case .shortLink(let link):
@@ -566,6 +562,16 @@ final class ColumnController: NSObject {
         case nil:
             showNote("No X link on the clipboard")
         }
+    }
+
+    /// Whether the clipboard holds an X link (or a t.co link that may lead to X), for ⌘V outside text.
+    static var clipboardHasXLink: Bool { XURLPolicy.pastedLink(in: clipboardText()) != nil }
+
+    private static func clipboardText() -> String {
+        let pasteboard = NSPasteboard.general
+        return [pasteboard.string(forType: .URL), pasteboard.string(forType: .string)]
+            .compactMap { $0 }
+            .joined(separator: "\n")
     }
 
     private func openPastedPage(_ page: URL) {
@@ -1078,6 +1084,14 @@ final class ColumnController: NSObject {
                 await Task.yield()
             }
             await tabEngine.finishNativeMenu(request.id, choice: picker.choice)
+            // X's item has been clicked (its "Copied" note shows); the link itself goes on the Mac
+            // clipboard here, since X's web copy does not get there from a native menu.
+            if let link = request.linkToCopy(forChoice: picker.choice) {
+                let pasteboard = NSPasteboard.general
+                pasteboard.clearContents()
+                pasteboard.setString(link.absoluteString, forType: .string)
+                pasteboard.setString(link.absoluteString, forType: .URL)
+            }
             if let own = picker.ownURL {
                 LinkRouter.openOutside(own)
             }

@@ -2888,6 +2888,73 @@ struct WebKitIntegrationTests {
         #expect(articleClicks == 0)
         #expect(harness.engine.currentURL?.path == "/home")
     }
+    @Test("⌘V passes to the window only while the page's focus is outside text fields, text areas and editable areas")
+    func pasteOutsideTextGoesToWindow() async throws {
+        let harness = try await FixtureHarness(
+            options: MinimalXEngineOptions(
+                initialMinimalModeEnabled: true,
+                initialHideInlineComposer: true,
+                healthCheckDelaySeconds: 0,
+                isInspectable: false,
+                presentPopupWindows: false,
+                ruleListIdentifier: "local.minimalx.paste.\(UUID().uuidString)"
+            )
+        )
+        defer { harness.cleanup() }
+        let webView = harness.engine.webView
+        let paste = #selector(NSText.paste(_:))
+        // Unknown counts as text: paste stays with the page.
+        webView.pageTextFocus = nil
+        #expect(webView.responds(to: paste))
+
+        let html = """
+        <!doctype html><html><head>\(Self.strictCSPMeta)</head><body>
+          <main role="main"><div data-testid="primaryColumn">
+            <input id="search" type="search"><textarea id="area"></textarea>
+            <div id="composer" contenteditable="true"><span id="inner">Hi</span></div>
+            <input id="box" type="checkbox"><button id="button">Like</button>
+          </div></main>
+        </body></html>
+        """
+        try await harness.loadFixture(html: html, url: "https://x.com/home")
+        try await harness.waitUntil(timeoutSeconds: 2.0) { webView.pageTextFocus == false }
+        #expect(!webView.responds(to: paste))
+        #expect(webView.responds(to: #selector(NSText.copy(_:))))
+        // The action goes on up the chain (in the app: to the window, which opens a copied X link).
+        let catcher = PasteCatcher()
+        let previous = webView.nextResponder
+        webView.nextResponder = catcher
+        #expect(webView.tryToPerform(paste, with: nil))
+        #expect(catcher.pastes == 1)
+        webView.nextResponder = previous
+
+        func focus(_ script: String) async throws {
+            _ = try await webView.evaluateJavaScript(script + " 0;", in: nil, contentWorld: .page)
+        }
+        for field in ["search", "area", "composer"] {
+            try await focus("document.getElementById('\(field)').focus();")
+            try await harness.waitUntil(timeoutSeconds: 2.0) { webView.pageTextFocus == true }
+            #expect(webView.responds(to: paste), "\(field)")
+            try await focus("document.activeElement.blur();")
+            try await harness.waitUntil(timeoutSeconds: 2.0) { webView.pageTextFocus == false }
+            #expect(!webView.responds(to: paste), "\(field)")
+        }
+        // Buttons and checkboxes take focus but no text.
+        for control in ["box", "button"] {
+            try await focus("document.getElementById('\(control)').focus();")
+            try await Task.sleep(nanoseconds: 200_000_000)
+            #expect(webView.pageTextFocus == false, "\(control)")
+        }
+        // Moving straight from one field to another stays text; a focused box taken away is noticed.
+        try await focus("document.getElementById('search').focus();")
+        try await harness.waitUntil(timeoutSeconds: 2.0) { webView.pageTextFocus == true }
+        try await focus("document.getElementById('area').focus();")
+        try await Task.sleep(nanoseconds: 200_000_000)
+        #expect(webView.pageTextFocus == true)
+        try await focus("document.getElementById('area').remove();")
+        try await harness.waitUntil(timeoutSeconds: 2.0) { webView.pageTextFocus == false }
+    }
+
     @Test("Reply on a post asks the app: a new panel, or X's own reply box here; the post's own page is untouched")
     func replyOpensInNewPanel() async throws {
         let harness = try await FixtureHarness(
@@ -3011,4 +3078,11 @@ struct WebKitIntegrationTests {
         """#, in: nil, contentWorld: .page)
         try await harness.waitUntil(timeoutSeconds: 3.0) { (try? await focusedID()) == "reply" }
     }
+}
+
+/// Stands in for the window in the responder chain: counts the pastes the web view passed on.
+@MainActor
+private final class PasteCatcher: NSResponder {
+    var pastes = 0
+    @objc func paste(_ sender: Any?) { pastes += 1 }
 }

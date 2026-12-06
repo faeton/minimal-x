@@ -4,6 +4,11 @@ A calm, native macOS reader for X (`x.com`) without browser clutter.
 
 Minimal X wraps the real X web app in a clean, dark-first window. It hides sidebars, trends, and upsells while keeping your "For You" and "Following" feeds, infinite scroll, and media playback intact.
 
+## What's New in 1.6.3
+
+- **⌘V opens a copied X link:** with no text field selected, pressing **⌘V** opens an X link from the clipboard (copied in Telegram, Mail…) as a new column, just like **Paste Link in New Panel**. In the composer, search, DMs or any other text field, ⌘V pastes as always.
+- **Copy link copies again:** **Copy link** in a post's Share menu now really puts the post's link on the clipboard.
+
 ## What's New in 1.6.2
 
 - **Reply in a new column:** pressing **Reply** on a post opens it as a new column on the right with the reply box ready, so the column you're reading stays where it was. With 5 columns open, the reply opens in the current column, as before.

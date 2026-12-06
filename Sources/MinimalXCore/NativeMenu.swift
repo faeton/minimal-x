@@ -16,6 +16,10 @@ public struct XNativeMenuItem: Equatable, Sendable {
 
     /// The SF Symbol for an item the app knows, or nil.
     public var symbolName: String? { XNativeMenuIcons.symbol(testID: testID, title: title) }
+
+    /// X's "Copy link" item (English title, like the icons). X's web copy does not reach the Mac
+    /// clipboard when the item is picked from the native menu, so the app copies the link itself.
+    public var isCopyLink: Bool { title.lowercased().hasPrefix("copy link") }
 }
 
 /// X's ⋯, Repost or Share menu, hidden in the page, for the app to show as a native menu.
@@ -44,6 +48,13 @@ public struct XNativeMenuRequest: Equatable, Sendable {
         self.viewportWidth = viewportWidth
         self.isShareMenu = isShareMenu
         self.postURL = postURL
+    }
+
+    /// The link the app puts on the clipboard after `choice` was picked: the post's own link when the
+    /// item is X's Copy link, nil otherwise (or when the post's link is unknown).
+    public func linkToCopy(forChoice choice: Int?) -> URL? {
+        guard let choice, items.indices.contains(choice), items[choice].isCopyLink else { return nil }
+        return postURL
     }
 
     /// A button in the right half of the page (the ⋯ button) gets the menu's right edge under it,

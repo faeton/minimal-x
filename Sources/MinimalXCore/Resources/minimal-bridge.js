@@ -428,6 +428,7 @@
 
   function evaluate(trigger, forceReport) {
     state.evaluationCount += 1;
+    reportTextFocus();
     reportGrokIcon();
     scheduleOpenPanelButtons();
 
@@ -902,6 +903,37 @@
       // Ignore during teardown.
     }
   }
+
+  // ---------- Text focus (for ⌘V) ----------
+  // ⌘V outside any text entry opens a copied X link as a new panel, so the app needs to know whether
+  // the page's focus is in one: a text field, a text area, an editable area (the composer, DMs) or a
+  // frame (unknown inside, so treated as text). Reported when it changes; also checked on every
+  // evaluate(), since a box that is taken away while focused gets no blur.
+  const NON_TEXT_INPUTS = new Set([
+    "button", "checkbox", "color", "file", "hidden", "image", "radio", "range", "reset", "submit",
+  ]);
+  let reportedTextFocus = null;
+  function isTextEntry(element) {
+    if (!element || element === document.body || element === document.documentElement) return false;
+    if (element.isContentEditable) return true;
+    const tag = element.tagName;
+    if (tag === "TEXTAREA" || tag === "IFRAME" || tag === "FRAME") return true;
+    if (tag === "INPUT") return !NON_TEXT_INPUTS.has(String(element.type || "text").toLowerCase());
+    return false;
+  }
+  function reportTextFocus() {
+    const editing = isTextEntry(document.activeElement);
+    if (editing === reportedTextFocus) return;
+    reportedTextFocus = editing;
+    try {
+      window.webkit?.messageHandlers?.minimalX?.postMessage({ kind: "textFocus", editing });
+    } catch (_err) {
+      // Ignore during teardown.
+    }
+  }
+  window.addEventListener("focusin", reportTextFocus, true);
+  // Between focusout and the next focusin the focus is briefly on the page itself: look after both.
+  window.addEventListener("focusout", () => setTimeout(reportTextFocus, 0), true);
 
   // ---------- Reply in a new panel ----------
   // A post's Reply button asks the app first. With room for another column, the app opens the post
@@ -1479,6 +1511,7 @@
     if (typeof cfg.nativeMenus === "boolean") setNativeMenus(cfg.nativeMenus);
   }
 
+  reportTextFocus();
   // Apply hiding & layout sheet immediately at document-start before first paint.
   applyEarlyProvisionalHide();
   startObserver();

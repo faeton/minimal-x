@@ -65,4 +65,22 @@ struct NativeMenuTests {
         #expect(XNativeMenuIcons.symbol(testID: nil, title: "Mute @alice") == "speaker.slash")
         #expect(XNativeMenuIcons.symbol(testID: nil, title: "Something new") == nil)
     }
+
+    @Test("Copy link puts the post's own link on the clipboard; nothing else does")
+    func copyLink() throws {
+        var share = body(items: [["title": "Copy link"], ["title": "Share post via …"], ["title": "Bookmark"]])
+        share["menu"] = "share"
+        share["post"] = "https://x.com/alice/status/101"
+        let request = try #require(XNativeMenuRequest.parse(share))
+        #expect(request.linkToCopy(forChoice: 0)?.absoluteString == "https://x.com/alice/status/101")
+        #expect(request.linkToCopy(forChoice: 1) == nil)
+        #expect(request.linkToCopy(forChoice: 2) == nil)
+        #expect(request.linkToCopy(forChoice: nil) == nil)
+        #expect(request.linkToCopy(forChoice: 9) == nil)
+        // Without a known post link nothing is copied (X's own click still happens).
+        share["post"] = nil
+        #expect(try #require(XNativeMenuRequest.parse(share)).linkToCopy(forChoice: 0) == nil)
+        #expect(XNativeMenuItem(title: "Copy link to post", testID: nil, isEnabled: true).isCopyLink)
+        #expect(!XNativeMenuItem(title: "Copy text", testID: nil, isEnabled: true).isCopyLink)
+    }
 }

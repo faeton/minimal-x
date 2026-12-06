@@ -11,6 +11,19 @@ public final class MinimalXWebView: WKWebView {
     public var onWillOpenContextMenu: ((NSMenu, NSEvent) -> Void)?
     private var sidewaysRouter = SidewaysScrollRouter()
 
+    /// Whether the page's focus is in a text entry, as the bridge reports it; nil until it has said.
+    public var pageTextFocus: Bool?
+
+    /// With the page's focus outside any text entry there is nothing to paste into, so the web view
+    /// lets `paste:` (⌘V, Edit > Paste) go on up the responder chain to the window, which opens a
+    /// copied X link. Unknown counts as text, so pasting into a field never breaks.
+    public override func responds(to aSelector: Selector!) -> Bool {
+        if aSelector == #selector(NSText.paste(_:)), pageTextFocus == false {
+            return false
+        }
+        return super.responds(to: aSelector)
+    }
+
     public override func willOpenMenu(_ menu: NSMenu, with event: NSEvent) {
         super.willOpenMenu(menu, with: event)
         onWillOpenContextMenu?(menu, event)

@@ -1279,6 +1279,11 @@ extension MinimalXWebEngine: WKScriptMessageHandler {
             return
         }
 
+        if dictionary["kind"] as? String == "textFocus" {
+            webView.pageTextFocus = dictionary["editing"] as? Bool
+            return
+        }
+
         if dictionary["kind"] as? String == "contextPost" {
             let post = (dictionary["post"] as? String).flatMap(URL.init(string:))
             lastContextPostURL = post.flatMap { XPhotoViewerRequest.isPostURL($0) ? $0 : nil }
@@ -1408,6 +1413,7 @@ extension MinimalXWebEngine: WKNavigationDelegate {
     public func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         guard webView === self.webView else { return }
         isAtTop = true
+        self.webView.pageTextFocus = nil // a new document: unknown until its bridge reports
         clearContextTarget()
         stallWatchdogTask?.cancel()
         stallWatchdogTask = nil
