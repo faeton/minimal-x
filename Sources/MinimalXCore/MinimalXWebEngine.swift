@@ -120,6 +120,9 @@ public final class MinimalXWebEngine: NSObject {
     /// Called when the user Command-clicks an internal X link to open it in a new identical window.
     /// Opens an X page "in a new window" (Cmd-click, Open Link in New Window, `target=_blank`); the app shows it as a new column.
     public var onOpenURLInNewWindow: ((URL) -> Void)?
+    /// A post's Reply button was clicked (not on that post's own page). Return true when the post was
+    /// opened as a new column for the reply; false lets X open its reply box here, as usual.
+    public var onReplyInPanel: ((URL) -> Bool)?
     /// Called when `window.close()` requests closing this engine's window.
     public var onCloseRequested: (() -> Void)?
     /// A plain click on a post's photo (only with `opensPhotosNatively`).
@@ -610,6 +613,54 @@ public final class MinimalXWebEngine: NSObject {
     }
 
     /// Shows the page's own menu instead (the app cannot show a native one).
+    /// Tells the bridge whether the reply went to a new column; if not, X opens its reply box here.
+    private func answerReply(_ id: String, opened: Bool) async {
+        _ = try? await webView.callAsyncJavaScript(
+            "if (globalThis.__minimalXBridge && globalThis.__minimalXBridge.replyAnswer) globalThis.__minimalXBridge.replyAnswer(id, opened);",
+            arguments: ["id": id, "opened": opened],
+            in: nil,
+            contentWorld: .defaultClient
+        )
+    }
+
+    /// The post whose reply box should get the focus once this page shows it, until when.
+    private var pendingReplyFocus: (statusID: String, until: Date)?
+
+    /// Focuses the reply box of the post at `url` as soon as this page shows that post (the page may
+    /// still be loading or moving there). Gives up after a minute, or when the user clicks or types
+    /// in the page first.
+    public func focusReplyBox(forPost url: URL) {
+        let parts = url.path.split(separator: "/")
+        guard XPhotoViewerRequest.isPostURL(url), parts.count >= 3, parts[1] == "status" else { return }
+        pendingReplyFocus = (String(parts[2]), Date().addingTimeInterval(60))
+        Task { await tryFocusReplyBox() }
+    }
+
+    private func tryFocusReplyBox() async {
+        guard let pending = pendingReplyFocus else { return }
+        guard Date() < pending.until else {
+            pendingReplyFocus = nil
+            return
+        }
+        let result: Any?
+        do {
+            result = try await webView.callAsyncJavaScript(
+                "return globalThis.__minimalXBridge && globalThis.__minimalXBridge.focusReply ? await globalThis.__minimalXBridge.focusReply(id) : 'unavailable';",
+                arguments: ["id": pending.statusID],
+                in: nil,
+                contentWorld: .defaultClient
+            )
+        } catch {
+            // The page was replaced while waiting (a load finishing); the next page tries again.
+            return
+        }
+        let outcome = result as? String ?? "unavailable"
+        // "replaced" is a newer request on the same page; it owns the outcome.
+        guard outcome != "replaced", outcome != "unavailable" else { return }
+        if pendingReplyFocus?.statusID == pending.statusID { pendingReplyFocus = nil }
+        Self.logger.notice("Reply box focus: \(outcome, privacy: .public)")
+    }
+
     public func cancelNativeMenu(_ id: String) async {
         _ = try? await webView.callAsyncJavaScript(
             "if (globalThis.__minimalXBridge && globalThis.__minimalXBridge.nativeMenuCancel) globalThis.__minimalXBridge.nativeMenuCancel(id);",
@@ -1249,6 +1300,17 @@ extension MinimalXWebEngine: WKScriptMessageHandler {
             return
         }
 
+        if dictionary["kind"] as? String == "replyInPanel" {
+            guard let id = dictionary["id"] as? String, !id.isEmpty, id.count <= 100 else { return }
+            let post = (dictionary["post"] as? String).flatMap(URL.init(string:)).flatMap {
+                XPhotoViewerRequest.isPostURL($0) ? $0 : nil
+            }
+            let opened = post.map { onReplyInPanel?($0) ?? false } ?? false
+            Self.logger.notice("Reply \(opened ? "opens in a new column" : "stays here", privacy: .public)")
+            Task { await self.answerReply(id, opened: opened) }
+            return
+        }
+
         if dictionary["kind"] as? String == "openPostInPanel" {
             if let raw = dictionary["post"] as? String, let url = URL(string: raw), XPhotoViewerRequest.isPostURL(url) {
                 onOpenURLInNewWindow?(url)
@@ -1366,6 +1428,9 @@ extension MinimalXWebEngine: WKNavigationDelegate {
         Task { [weak self] in
             await self?.pushConfigurationToBridge()
             self?.scheduleHealthCheckIfNeeded()
+        }
+        if pendingReplyFocus != nil {
+            Task { [weak self] in await self?.tryFocusReplyBox() }
         }
         scheduleStallWatchdog()
     }

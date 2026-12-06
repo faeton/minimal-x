@@ -903,6 +903,95 @@
     }
   }
 
+  // ---------- Reply in a new panel ----------
+  // A post's Reply button asks the app first. With room for another column, the app opens the post
+  // there and its reply box gets the focus (`focusReply`); otherwise (5 columns, no app) it answers
+  // "here" and the click is replayed, so X opens its own reply box in place, as always. The page's
+  // own post (its status page) keeps X's behaviour: its reply box is already on screen.
+  const REPLY_TRIGGER = 'article[data-testid="tweet"] [data-testid="reply"]';
+  const REPLY_ANSWER_MS = 1500; // no answer from the app → reply here
+  const REPLY_FOCUS_WAIT_MS = 45000; // a slow connection may take long to draw the reply box
+  const replyPanel = { seq: 0, pending: new Map(), replaying: null, waiter: null };
+
+  function statusIDOfPath(path) {
+    const match = (path || "").replace(/\/+$/, "").match(POST_PATH_REGEX);
+    return match ? match[2] : null;
+  }
+
+  function interceptReply(event) {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    if (classifyLocation() === "disallowed") return;
+    const target = event.target;
+    const button = target && target.closest ? target.closest(REPLY_TRIGGER) : null;
+    if (!button || button === replyPanel.replaying) return;
+    const post = postURLOfArticle(button.closest("article"));
+    if (!post) return;
+    const postID = statusIDOfPath(new URL(post).pathname);
+    if (postID && postID === statusIDOfPath(location.pathname)) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    const id = `reply-${++replyPanel.seq}`;
+    replyPanel.pending.set(id, button);
+    setTimeout(() => replyAnswer(id, false), REPLY_ANSWER_MS);
+    try {
+      window.webkit.messageHandlers.minimalX.postMessage({ kind: "replyInPanel", id, post });
+    } catch (_err) {
+      replyAnswer(id, false);
+    }
+  }
+
+  // The app's answer: `opened` means the post is in a new column; otherwise reply here.
+  function replyAnswer(id, opened) {
+    const button = replyPanel.pending.get(id);
+    if (!button) return false;
+    replyPanel.pending.delete(id);
+    if (opened || !button.isConnected) return false;
+    replyPanel.replaying = button;
+    try {
+      button.click();
+    } finally {
+      replyPanel.replaying = null;
+    }
+    return true;
+  }
+
+  // In the new column: wait until this page shows the post and its reply box, then focus the box.
+  // Resolves "focused", "abandoned" (the user clicked or typed first: their focus wins), or "timeout".
+  function focusReply(statusID) {
+    if (replyPanel.waiter) replyPanel.waiter("replaced");
+    return new Promise((resolve) => {
+      let observer = null;
+      let timer = 0;
+      const finish = (result) => {
+        if (replyPanel.waiter !== finish) return;
+        replyPanel.waiter = null;
+        if (observer) observer.disconnect();
+        clearTimeout(timer);
+        window.removeEventListener("pointerdown", abandon, true);
+        window.removeEventListener("keydown", abandon, true);
+        resolve(result);
+      };
+      const abandon = (event) => {
+        if (event.isTrusted) finish("abandoned");
+      };
+      const attempt = () => {
+        if (String(statusID) !== statusIDOfPath(location.pathname)) return;
+        const editor = [...document.querySelectorAll('[data-testid="tweetTextarea_0"]')]
+          .find((element) => !element.closest('[role="dialog"]'));
+        if (!editor) return;
+        editor.focus();
+        if (document.activeElement === editor || editor.contains(document.activeElement)) finish("focused");
+      };
+      replyPanel.waiter = finish;
+      observer = new MutationObserver(attempt);
+      observer.observe(document.documentElement, { childList: true, subtree: true });
+      timer = setTimeout(() => finish("timeout"), REPLY_FOCUS_WAIT_MS);
+      window.addEventListener("pointerdown", abandon, true);
+      window.addEventListener("keydown", abandon, true);
+      attempt();
+    });
+  }
+
   // "Open in New Panel": a small button in each post's top-right row, left of X's Grok button.
   // Added in a microtask after new posts appear (before paint, and also in hidden preloaded pages,
   // where animation frames do not run); X's buttons are untouched.
@@ -919,7 +1008,6 @@
     });
   }
 
-  // The row holding X's Grok and ⋯ buttons: the caret's nearest ancestor with more than one button.
   // Where the button goes: at the front of the icon group that holds X's ⋯ button. On x.com the
   // name line holds the name and a column wrapper; inside the wrapper, a row holds X's Grok slot and
   // its ⋯ slot. The group is the first row-laid-out element under the name line on the way to ⋯ (or
@@ -1249,6 +1337,7 @@
   window.addEventListener("click", handlePhotoClick, true);
   window.addEventListener("contextmenu", handleContextMenu, true);
   window.addEventListener("click", armNativeMenu, true);
+  window.addEventListener("click", interceptReply, true);
 
   window.addEventListener("scroll", handlePassiveScroll, { passive: true });
   window.addEventListener("popstate", () => {
@@ -1284,6 +1373,8 @@
       return evaluate(trigger || "native", true);
     },
     setNativeMenus,
+    replyAnswer,
+    focusReply,
     nativeMenuShown,
     nativeMenuChoose,
     nativeMenuCancel(id) {

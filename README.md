@@ -4,6 +4,12 @@ A calm, native macOS reader for X (`x.com`) without browser clutter.
 
 Minimal X wraps the real X web app in a clean, dark-first window. It hides sidebars, trends, and upsells while keeping your "For You" and "Following" feeds, infinite scroll, and media playback intact.
 
+## What's New in 1.6.2
+
+- **Reply in a new column:** pressing **Reply** on a post opens it as a new column on the right with the reply box ready, so the column you're reading stays where it was. With 5 columns open, the reply opens in the current column, as before.
+- **Tidier tab switcher:** the selected tab no longer runs into the switcher's right edge.
+- **Website:** [minimal-x.laikrodiz.workers.dev](https://minimal-x.laikrodiz.workers.dev)
+
 ## What's New in 1.6.1
 
 - **Open in New Panel on every post:** a small panel icon next to the post's Grok and **⋯** buttons opens that post as a new column on the right, leaving the column you are reading where it was. With 5 columns open, the last column makes way.

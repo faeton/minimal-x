@@ -104,11 +104,11 @@ final class BarIconButton: NSButton {
     }
 }
 
-/// Home, Notifications, and Search in one rounded switcher that behaves like a native segmented control.
+/// Home, Grok, Alerts, and Search in one rounded switcher that behaves like a native segmented control.
 ///
 /// The control keeps one width (room for the longest label), so changing page never moves it. The
 /// current page's segment is wide and labelled with a highlight behind it; on any other page (a post,
-/// a profile) the three segments share the width and show icons only. On a change the highlight
+/// a profile) the segments share the width and show icons only. On a change the highlight
 /// slides to the new segment while the segments resize and the labels cross-fade, all on one
 /// ease-out curve. The column chooses the tab synchronously on a click, so the highlight moves at once.
 final class PageSwitcherView: NSView {
@@ -252,16 +252,12 @@ final class PageSwitcherView: NSView {
 
     /// Segment frames for the current state. The current segment takes whatever the others leave.
     private func segmentFrames() -> [NSRect] {
-        let available = Self.totalWidth - Self.inset * 2 - Self.gap * 2
-        var widths: [CGFloat]
-        if let index = segments.firstIndex(where: { $0.section == current }) {
-            widths = segments.map(\.compactWidthNeeded)
-            widths[index] = 0
-            widths[index] = available - widths.reduce(0, +)
-        } else {
-            let equal = (available / 3).rounded(.down)
-            widths = [equal, available - equal * 2, equal]
-        }
+        let widths = XSwitcherLayout.segmentWidths(
+            compactWidths: segments.map(\.compactWidthNeeded),
+            current: segments.firstIndex { $0.section == current },
+            innerWidth: Self.totalWidth - Self.inset * 2,
+            gap: Self.gap
+        )
         var x = Self.inset
         return widths.map { width in
             defer { x += width + Self.gap }

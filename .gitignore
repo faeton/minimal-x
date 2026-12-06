@@ -23,3 +23,6 @@ xcuserdata/
 *.pem
 *.p12
 *.mobileprovision
+
+# Cloudflare Wrangler local state
+.wrangler/

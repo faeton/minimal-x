@@ -130,5 +130,26 @@ swift test
 - Grok tab (TASK-055): `swift test` (87 tests in 9 suites). Off-screen renders: X's `/i/grok` page fits a 500pt column in Minimal mode; the four-tab switcher is 220pt wide. Read-only: no Grok message was sent.
 - Grok icon from X (TASK-056): `swift test` (90 tests in 10 suites); the bridge reads the single-path icon of X's sidebar Grok link at runtime and the app keeps it in its own preferences. Tests and render checks use a made-up shape only.
 - Grok icon stays put; Alerts label (TASK-057, TASK-058): `swift test` (90 tests in 10 suites); switcher 186pt wide (was 220pt).
+- Reply in a new panel (TASK-066): `swift test` (97 tests in 11 suites). WebKit tests: a feed Reply click is held and reported with the post URL and never reaches X's handler when the app opens a column; it reaches X's handler when the app declines (5 columns) or has no handler; the post's own page is untouched; the focus request skips another post's page and a dialog's box and focuses the post's box once it appears. A read-only, off-screen live check on the signed-in feed: the held click opened nothing; the declined click opened X's reply box at once (at column width X shows it as the `/compose/post` page; it was left empty, nothing typed or posted); moving the loaded Home page to the post with X's router showed the post with its inline reply box in about 4s, focused only with the request (a control run without it left the focus on a link). A full page load of a post took over a minute to start X on this connection, which is why new columns use the preloaded page.
+- Switcher widths (TASK-064): `swift test` (95 tests in 11 suites); `XSwitcherLayout` counts a gap between every pair of the four segments (it counted two, from the three-tab switcher), so segments and gaps fill the track's inside exactly and the last segment keeps its 2pt inset. An off-screen render of `PageSwitcherView` with each tab current shows the Search highlight clear of the border.
 - Open in New Panel post button (TASK-061): `swift test` (91 tests in 10 suites). The WebKit test copies x.com's header nesting (name line, column wrapper, icon row) and covers a post with Grok, Grok added after ⋯ (in front of the button), a post without Grok, a re-rendered header, no further moves once placed, and a click that opens the post as a new panel without reaching the post; it fails on the first version, which put the button on its own line. A read-only, off-screen live check of the signed-in Home feed found one button per post at x 411 next to Grok (438) and ⋯ (465), and just left of ⋯ on an ad; nothing was clicked.
 - Shared tab preloads (TASK-059): Grok, Alerts and Search preload hidden one at a time after the first feed; `swift test` (90 tests in 10 suites). The queue was checked by reading the code; on the running app, `/usr/bin/log show --predicate 'subsystem == "local.minimalx.app"' --last 5m | grep 'Preloading the shared'` shows each step.
+
+## Promo Site
+
+`site/public/index.html` is the one-page promo site: one self-contained file (inline CSS, SVG and a small script; no external requests, no build). Open it in a browser to preview.
+
+It is live at https://minimal-x.laikrodiz.workers.dev as the Cloudflare Worker `minimal-x`, which serves `site/public/` as static assets (no Worker code; `site/wrangler.jsonc`). `site/public/_headers` adds a Content-Security-Policy that allows only the page's inline CSS and script and its `data:` favicon, plus `nosniff`, a referrer policy and a permissions policy. To redeploy after a change (signed in with `npx wrangler login`):
+
+```sh
+cd site
+npx wrangler deploy
+curl -sI https://minimal-x.laikrodiz.workers.dev/ | head -1   # HTTP/2 200
+```
+
+A workers.dev address is always `<worker>.<account subdomain>.workers.dev`; a custom domain can be added to the Worker in the Cloudflare dashboard.
+
+- The app window on the page is drawn in HTML/CSS with invented accounts; it uses no X or Grok logos, and the footer says the project is not affiliated with X Corp.
+- Its column bars copy the app's sizes in points (`ColumnController`: 40pt bar, 28x24pt buttons, 76pt traffic-light inset; `PageSwitcherView`: 186x28pt track, 32pt icon segments, 40pt for Alerts with its badge, the current tab labelled in 12pt semibold), with 1pt = `--pt`. The Grok segment shows the app's own `sparkle` fallback, not X's icon. Change the page when those sizes change.
+- On each release, update (and redeploy) the two **Download** links (they name the versioned zip, e.g. `v1.6.1/Minimal-X-1.6.1-macOS-arm64.zip`), the version and size in the hero badge and install card, and the "New in" badge.
+- Claims on the page follow the README and the code (for example, "no analytics, no servers of its own" matches `LinkRouter`'s ephemeral t.co lookup and the absence of any other outbound requests).

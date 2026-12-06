@@ -19,6 +19,9 @@ protocol ColumnHost: AnyObject {
     func columnThemeDidChange(_ column: ColumnController)
     func column(_ column: ColumnController, openChildEngine engine: MinimalXWebEngine, features: WKWindowFeatures)
     func column(_ column: ColumnController, openURLInNewWindow url: URL)
+    /// Opens `post` as a new column for a reply and returns true; false when no column can be added
+    /// (the reply then opens in `column`, as on X).
+    func column(_ column: ColumnController, openReplyPanelFor post: URL) -> Bool
     func columnRequestsAppearance(_ appearance: MinimalXAppearance)
     func columnRequestsToggleNotificationAlerts()
     func columnDidClearLocalSession(_ column: ColumnController)
@@ -94,6 +97,9 @@ final class ColumnController: NSObject {
 
     /// The engine of the tab on screen.
     var engine: MinimalXWebEngine? { tabEngines[activeTab] }
+    /// A post this column was opened for, to reply to: its reply box gets the focus once the page
+    /// shows it (kept here until the column's engine exists).
+    private var pendingReplyPost: URL?
 
     init(
         preferences: MinimalXPreferences,
@@ -855,6 +861,15 @@ final class ColumnController: NSObject {
 
     /// Shows `page` in the preloaded page this column just took over: Home as it is, any other X page
     /// through X's router. The page follows this column's current Minimal and composer settings.
+    /// Focuses the reply box of `post` once this column's page shows it.
+    func focusReplyBox(for post: URL) {
+        if let engine {
+            engine.focusReplyBox(forPost: post)
+        } else {
+            pendingReplyPost = post
+        }
+    }
+
     func showPreloadedPage(at page: URL) {
         guard let engine else { return }
         let minimal = !launchForcedFullX && preferences.minimalModeEnabled
@@ -943,6 +958,14 @@ final class ColumnController: NSObject {
         created.onOpenURLInNewWindow = { [weak self] url in
             guard let self else { return }
             self.host?.column(self, openURLInNewWindow: url)
+        }
+        created.onReplyInPanel = { [weak self] post in
+            guard let self, let host = self.host else { return false }
+            return host.column(self, openReplyPanelFor: post)
+        }
+        if tab == activeTab, let post = pendingReplyPost {
+            pendingReplyPost = nil
+            created.focusReplyBox(forPost: post)
         }
         // Other sites open in the browser; a t.co link that leads back to X opens as a column here.
         created.onExternalOpenURL = { [weak self] url in

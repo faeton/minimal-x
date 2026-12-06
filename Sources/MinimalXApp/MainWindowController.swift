@@ -233,11 +233,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     /// Adds a column showing `page` beside `source`. While columns fit on screen the window widens by
     /// one column; beyond that the window keeps its width and the new column scrolls into view.
     /// Blocked (beep) when the window already holds the maximum number of columns.
-    private func insertColumn(beside source: ColumnController, left: Bool, page: URL) {
+    @discardableResult
+    private func insertColumn(beside source: ColumnController, left: Bool, page: URL) -> ColumnController? {
         guard canAddColumn, let window, let sourceIndex = columns.firstIndex(where: { $0 === source }) else {
             NSSound.beep()
             Self.logger.notice("Column add blocked; columns=\(self.columns.count)")
-            return
+            return nil
         }
         let index = MinimalXColumnLayout.insertionIndex(copying: sourceIndex, left: left)
         let column = makeColumn(showing: page)
@@ -269,6 +270,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         syncAppearance()
         Self.logger.notice("Column added at index \(index) (left=\(left)); columns=\(self.columns.count) visible=\(self.visibleColumnCount)")
         onMenuStateNeedsUpdate?()
+        return column
     }
 
     /// Removes one column (never the last) and narrows the window, keeping the others in place.
@@ -450,6 +452,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         } else {
             replaceColumn(toOpen: url, beside: column)
         }
+    }
+
+    /// Reply on a post: the post opens as a new column with its reply box focused. With 5 columns
+    /// open nothing is replaced; the reply opens in the column it came from, as on X.
+    func column(_ column: ColumnController, openReplyPanelFor post: URL) -> Bool {
+        guard canAddColumn, let added = insertColumn(beside: column, left: false, page: post) else { return false }
+        added.focusReplyBox(for: post)
+        return true
     }
 
     /// A new column for `page`. An X page that a loaded page can show takes over the hidden,

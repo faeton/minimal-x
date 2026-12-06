@@ -2888,4 +2888,127 @@ struct WebKitIntegrationTests {
         #expect(articleClicks == 0)
         #expect(harness.engine.currentURL?.path == "/home")
     }
+    @Test("Reply on a post asks the app: a new panel, or X's own reply box here; the post's own page is untouched")
+    func replyOpensInNewPanel() async throws {
+        let harness = try await FixtureHarness(
+            options: MinimalXEngineOptions(
+                initialMinimalModeEnabled: true,
+                initialHideInlineComposer: true,
+                healthCheckDelaySeconds: 0,
+                isInspectable: false,
+                presentPopupWindows: false,
+                ruleListIdentifier: "local.minimalx.reply.\(UUID().uuidString)"
+            )
+        )
+        defer { harness.cleanup() }
+        var asked: [URL] = []
+        var answer = true
+        harness.engine.onReplyInPanel = { post in
+            asked.append(post)
+            return answer
+        }
+
+        let html = """
+        <!doctype html><html><head>\(Self.strictCSPMeta)</head><body>
+          <header role="banner"><button data-testid="SideNav_AccountSwitcher_Button">Me</button></header>
+          <main role="main"><div data-testid="primaryColumn">
+            <div role="tablist"><div role="tab" aria-selected="true">For you</div></div>
+            <article data-testid="tweet" id="post"><a href="/alice/status/101"><time>1h</time></a>
+              <div role="group"><button data-testid="reply" aria-label="Reply"><svg></svg></button></div></article>
+          </div></main>
+        </body></html>
+        """
+        try await harness.loadFixture(html: html, url: "https://x.com/home")
+        // X's own reply box stands in as a page-world click handler on the button.
+        _ = try await harness.engine.webView.evaluateJavaScript(
+            "window.__replyBoxes = 0; document.querySelector('[data-testid=reply]').addEventListener('click', () => window.__replyBoxes++); 0;",
+            in: nil, contentWorld: .page
+        )
+        func clickReply() async throws {
+            _ = try await harness.engine.webView.evaluateJavaScript(
+                "document.querySelector('#post [data-testid=reply]').click(); 0;", in: nil, contentWorld: .page
+            )
+        }
+        func replyBoxes() async throws -> Int {
+            try await harness.engine.webView.evaluateJavaScript("window.__replyBoxes", in: nil, contentWorld: .page) as? Int ?? -1
+        }
+
+        // Room for a column: the post goes there, and X's reply box never opens here.
+        try await clickReply()
+        try await harness.waitUntil(timeoutSeconds: 2.0) { asked.count == 1 }
+        #expect(asked.first?.absoluteString == "https://x.com/alice/status/101")
+        try await Task.sleep(nanoseconds: 300_000_000)
+        #expect(try await replyBoxes() == 0)
+
+        // Five columns: the app says no, and the click reaches X's reply box here.
+        answer = false
+        try await clickReply()
+        try await harness.waitUntil(timeoutSeconds: 2.0) { (try? await replyBoxes()) == 1 }
+        #expect(asked.count == 2)
+
+        // No app answering: X's reply box, as before.
+        harness.engine.onReplyInPanel = nil
+        try await clickReply()
+        try await harness.waitUntil(timeoutSeconds: 2.0) { (try? await replyBoxes()) == 2 }
+
+        // On the post's own page its reply box is already there: X handles Reply directly.
+        harness.engine.onReplyInPanel = { post in
+            asked.append(post)
+            return true
+        }
+        _ = try await harness.engine.webView.evaluateJavaScript(
+            "history.pushState({}, '', '/alice/status/101'); 0;", in: nil, contentWorld: .page
+        )
+        try await clickReply()
+        try await harness.waitUntil(timeoutSeconds: 2.0) { (try? await replyBoxes()) == 3 }
+        #expect(asked.count == 2)
+    }
+
+    @Test("A new reply panel focuses the post's own reply box once the page shows that post")
+    func replyPanelFocusesReplyBox() async throws {
+        let harness = try await FixtureHarness(
+            options: MinimalXEngineOptions(
+                initialMinimalModeEnabled: true,
+                initialHideInlineComposer: true,
+                healthCheckDelaySeconds: 0,
+                isInspectable: false,
+                presentPopupWindows: false,
+                ruleListIdentifier: "local.minimalx.replyfocus.\(UUID().uuidString)"
+            )
+        )
+        defer { harness.cleanup() }
+        let html = """
+        <!doctype html><html><head>\(Self.strictCSPMeta)</head><body>
+          <header role="banner"><button data-testid="SideNav_AccountSwitcher_Button">Me</button></header>
+          <main role="main"><div data-testid="primaryColumn"><div id="thread"></div></div></main>
+          <div role="dialog"><div data-testid="tweetTextarea_0" contenteditable="true" role="textbox" id="modal"></div></div>
+        </body></html>
+        """
+        try await harness.loadFixture(html: html, url: "https://x.com/home")
+        func focusedID() async throws -> String {
+            try await harness.engine.webView.evaluateJavaScript("document.activeElement ? document.activeElement.id : ''", in: nil, contentWorld: .page) as? String ?? ""
+        }
+
+        harness.engine.focusReplyBox(forPost: URL(string: "https://x.com/alice/status/101")!)
+        // Another post's page with a reply box: not this one, so nothing is focused.
+        _ = try await harness.engine.webView.evaluateJavaScript(#"""
+        history.pushState({}, '', '/bob/status/202');
+        document.getElementById('thread').innerHTML = '<div data-testid="tweetTextarea_0" contenteditable="true" role="textbox" id="other"></div>';
+        0;
+        """#, in: nil, contentWorld: .page)
+        try await Task.sleep(nanoseconds: 300_000_000)
+        #expect(try await focusedID() != "other")
+        #expect(try await focusedID() != "modal")
+
+        // The page moves to the post and draws its reply box a moment later: that box gets the focus.
+        _ = try await harness.engine.webView.evaluateJavaScript(#"""
+        history.pushState({}, '', '/alice/status/101');
+        document.getElementById('thread').innerHTML = '';
+        setTimeout(() => {
+          document.getElementById('thread').innerHTML = '<div data-testid="tweetTextarea_0" contenteditable="true" role="textbox" id="reply"></div>';
+        }, 200);
+        0;
+        """#, in: nil, contentWorld: .page)
+        try await harness.waitUntil(timeoutSeconds: 3.0) { (try? await focusedID()) == "reply" }
+    }
 }
