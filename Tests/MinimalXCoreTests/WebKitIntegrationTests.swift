@@ -2759,4 +2759,133 @@ struct WebKitIntegrationTests {
         try? await Task.sleep(nanoseconds: 200_000_000)
         #expect(icons.count == 1)
     }
+    @Test("Each post gets one Open in New Panel button left of Grok, which opens the post without opening it here")
+    func openInNewPanelButton() async throws {
+        let harness = try await FixtureHarness(
+            options: MinimalXEngineOptions(
+                initialMinimalModeEnabled: true,
+                initialHideInlineComposer: true,
+                healthCheckDelaySeconds: 0,
+                isInspectable: false,
+                presentPopupWindows: false,
+                ruleListIdentifier: "local.minimalx.openpanel.\(UUID().uuidString)"
+            )
+        )
+        defer { harness.cleanup() }
+        var opened: [URL] = []
+        harness.engine.onOpenURLInNewWindow = { opened.append($0) }
+
+        // The header line as read from x.com: a row with the name and a column wrapper, which holds a row of
+        // icon slots (X's Grok button, then ⋯).
+        // X often draws ⋯ first and adds Grok a moment later (#late); some posts have no Grok at all (#plain).
+        func post(_ id: String, _ handle: String, _ number: Int, grok: Bool) -> String {
+            let grokSlot = grok ? #"<div><button aria-label="Grok actions"><svg></svg></button></div>"# : ""
+            return """
+            <article data-testid="tweet" id="\(id)"><div class="body"><div class="line"><div data-testid="User-Name"><a href="/\(handle)">\(handle)</a><a href="/\(handle)/status/\(number)"><time>1h</time></a></div><div class="stack"><div class="row">\(grokSlot)<div class="slot"><button data-testid="caret" aria-label="More"><div><svg></svg></div></button></div></div></div></div><div>Text</div><div role="group"><button data-testid="reply"></button><button data-testid="like"></button></div></div></article>
+            """
+        }
+        let html = """
+        <!doctype html><html><head>\(Self.strictCSPMeta)</head><body>
+          <header role="banner"><button data-testid="SideNav_AccountSwitcher_Button">Me</button></header>
+          <main role="main"><div data-testid="primaryColumn">
+            <div role="tablist"><div role="tab" aria-selected="true">For you</div></div>
+            \(post("post", "alice", 101, grok: true))
+            \(post("late", "bob", 202, grok: false))
+            \(post("plain", "carol", 303, grok: false))
+          </div></main>
+        </body></html>
+        """
+        try await harness.loadFixture(html: html, url: "https://x.com/home")
+        // The fixture's CSP allows no style sheets, so x.com's layout is set here; the next pass of the
+        // bridge then has to move the button into the icon row.
+        _ = try await harness.engine.webView.evaluateJavaScript(#"""
+        for (const [selector, direction] of [['.line', 'row'], ['.stack', 'column'], ['.row', 'row'], ['.slot', 'row']]) {
+          for (const element of document.querySelectorAll(selector)) {
+            element.style.display = 'flex';
+            element.style.flexDirection = direction;
+          }
+        }
+        document.querySelector('main').appendChild(document.createElement('div'));
+        0;
+        """#, in: nil, contentWorld: .page)
+        _ = try await harness.engine.webView.evaluateJavaScript(
+            "window.__articleClicks = 0; document.getElementById('post').addEventListener('click', () => window.__articleClicks++);",
+            in: nil, contentWorld: .page
+        )
+        // For each post: how many buttons, and whether ours sits in the icon group, before Grok and ⋯.
+        func layout() async throws -> [String: [String: Any]] {
+            let json = try await harness.engine.webView.evaluateJavaScript(#"""
+            JSON.stringify(Object.fromEntries([...document.querySelectorAll('article')].map(a => {
+              const ours = a.querySelector('[data-xmin-open-panel]');
+              const before = (x, y) => !!(x && y && (x.compareDocumentPosition(y) & Node.DOCUMENT_POSITION_FOLLOWING));
+              const grok = a.querySelector('[aria-label="Grok actions"]');
+              return [a.id, {
+                count: a.querySelectorAll('[data-xmin-open-panel]').length,
+                inLine: !!(ours && ours.parentElement.classList.contains('row')),
+                afterName: before(a.querySelector('[data-testid="User-Name"]'), ours) && !(ours && ours.closest('[data-testid="User-Name"]')),
+                leftOfGrok: grok ? before(ours, grok) : true,
+                leftOfCaret: before(ours, a.querySelector('[data-testid="caret"]')),
+                label: ours ? ours.querySelector('button').title : '',
+              }];
+            })))
+            """#, in: nil, contentWorld: .page) as? String ?? "{}"
+            return (try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: [String: Any]]) ?? [:]
+        }
+        func placedOnce(_ ids: [String]) async -> Bool {
+            guard let state = try? await layout() else { return false }
+            return ids.allSatisfy { id in
+                let post = state[id] ?? [:]
+                return post["count"] as? Int == 1 && post["inLine"] as? Bool == true && post["afterName"] as? Bool == true
+                    && post["leftOfGrok"] as? Bool == true && post["leftOfCaret"] as? Bool == true
+            }
+        }
+
+        try await harness.waitUntil(timeoutSeconds: 2.0) { await placedOnce(["post", "late", "plain"]) }
+        #expect(try await layout()["post"]?["label"] as? String == "Open in New Panel")
+
+        // X adds the Grok button after ⋯, here in front of everything in the group: the button moves back
+        // to the front, still one, still left of Grok, and then stays put.
+        _ = try await harness.engine.webView.evaluateJavaScript(#"""
+        (() => {
+          const row = document.querySelector('#late .row');
+          const slot = document.createElement('div');
+          slot.innerHTML = '<button aria-label="Grok actions"><svg></svg></button>';
+          row.insertBefore(slot, row.firstElementChild);
+        })()
+        """#, in: nil, contentWorld: .page)
+        try await harness.waitUntil(timeoutSeconds: 2.0) { await placedOnce(["late"]) }
+        #expect(await placedOnce(["post", "late", "plain"]))
+        _ = try await harness.engine.webView.evaluateJavaScript(#"""
+        window.__moves = 0;
+        new MutationObserver(records => { window.__moves += records.length; })
+          .observe(document.querySelector('main'), { childList: true, subtree: true });
+        document.querySelector('main').appendChild(document.createElement('div'));
+        0;
+        """#, in: nil, contentWorld: .page)
+        try await Task.sleep(nanoseconds: 300_000_000)
+        let moves = try await harness.engine.webView.evaluateJavaScript("window.__moves", in: nil, contentWorld: .page) as? Int
+        #expect(moves == 1) // the node added above; placement moved nothing
+
+        // X re-renders a header line without the button: it comes back, once.
+        _ = try await harness.engine.webView.evaluateJavaScript(#"""
+        (() => {
+          const old = document.querySelector('#post .line');
+          const fresh = old.cloneNode(true);
+          fresh.querySelector('[data-xmin-open-panel]').remove();
+          old.replaceWith(fresh);
+        })()
+        """#, in: nil, contentWorld: .page)
+        try await harness.waitUntil(timeoutSeconds: 2.0) { await placedOnce(["post"]) }
+
+        // A click opens the post as a new panel and never reaches the post (which would open it here).
+        _ = try await harness.engine.webView.evaluateJavaScript(
+            "document.querySelector('#post [data-xmin-open-panel] button').click()",
+            in: nil, contentWorld: .page
+        )
+        try await harness.waitUntil(timeoutSeconds: 2.0) { opened.count == 1 }
+        #expect(opened.first?.absoluteString == "https://x.com/alice/status/101")
+        let articleClicks = try await harness.engine.webView.evaluateJavaScript("window.__articleClicks", in: nil, contentWorld: .page) as? Int
+        #expect(articleClicks == 0)
+        #expect(harness.engine.currentURL?.path == "/home")
+    }
 }

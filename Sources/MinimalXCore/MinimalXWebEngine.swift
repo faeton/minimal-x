@@ -1249,6 +1249,13 @@ extension MinimalXWebEngine: WKScriptMessageHandler {
             return
         }
 
+        if dictionary["kind"] as? String == "openPostInPanel" {
+            if let raw = dictionary["post"] as? String, let url = URL(string: raw), XPhotoViewerRequest.isPostURL(url) {
+                onOpenURLInNewWindow?(url)
+            }
+            return
+        }
+
         if dictionary["kind"] as? String == "grokIcon" {
             if let icon = XNavIcon.parse(dictionary) { onGrokIcon?(icon) }
             return

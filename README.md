@@ -4,6 +4,10 @@ A calm, native macOS reader for X (`x.com`) without browser clutter.
 
 Minimal X wraps the real X web app in a clean, dark-first window. It hides sidebars, trends, and upsells while keeping your "For You" and "Following" feeds, infinite scroll, and media playback intact.
 
+## What's New in 1.6.1
+
+- **Open in New Panel on every post:** a small panel icon next to the post's Grok and **⋯** buttons opens that post as a new column on the right, leaving the column you are reading where it was. With 5 columns open, the last column makes way.
+
 ## What's New in 1.6.0
 
 - **Grok tab:** the column switcher now reads **Home, Grok, Alerts, Search**. Grok opens X's own Grok page and keeps your conversation when you switch away; choosing it again (or `⇧⌘G`) starts a new chat. Its icon is the one X shows in its own sidebar. Notifications is now labeled **Alerts**, which keeps the switcher compact.
@@ -96,8 +100,10 @@ Open `Minimal X.app` and sign in with your X username and password. Two-factor a
 Each column has a compact toolbar:
 
 - **Left:** **Close Column** (`×`, shown when 2+ columns are open) and **Left Panel** (toggles Minimal mode and Full X).
-- **Center:** **Home**, **Notifications** (with unread badge), and **Search** live tabs.
+- **Center:** **Home**, **Grok**, **Alerts** (with unread badge), and **Search** live tabs.
 - **Right:** **New Column** (`⌘T`, or Option-click to add on the left) and `•••` (**More**), which holds **Paste Link in New Panel** (or **This Panel** at 5 columns), **Open Current Page in Safari**, **Share…**, **Hide Composer**, **Notification Alerts**, **Appearance**, **Enable Web Inspector**, and **Clear Local Session…**.
+
+Each post's header has an **Open in New Panel** button (left of X's Grok and **⋯** buttons) that opens the post as a new column on the right.
 
 Menu-bar commands and keyboard shortcuts act on the column you last clicked.
 

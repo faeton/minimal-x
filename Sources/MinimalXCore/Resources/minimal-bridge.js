@@ -429,6 +429,7 @@
   function evaluate(trigger, forceReport) {
     state.evaluationCount += 1;
     reportGrokIcon();
+    scheduleOpenPanelButtons();
 
     const root = document.documentElement;
     const primaryColumn = document.querySelector('[data-testid="primaryColumn"]');
@@ -754,6 +755,8 @@
         return;
       }
 
+      if (hasAddedNodes) scheduleOpenPanelButtons();
+
       // Drop minimal hiding synchronously before paint if login/password/challenge appears.
       const root = document.documentElement;
       if (
@@ -898,6 +901,138 @@
     } catch (_err) {
       // Ignore during teardown.
     }
+  }
+
+  // "Open in New Panel": a small button in each post's top-right row, left of X's Grok button.
+  // Added in a microtask after new posts appear (before paint, and also in hidden preloaded pages,
+  // where animation frames do not run); X's buttons are untouched.
+  const OPEN_PANEL_ATTR = "data-xmin-open-panel";
+  const OPEN_PANEL_SVG_PATH = "M6 3.5h7a2 2 0 0 1 2 2v13a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-13a2 2 0 0 1 2-2zM19.5 8.5v7M16 12h7";
+  let openPanelScheduled = false;
+
+  function scheduleOpenPanelButtons() {
+    if (openPanelScheduled) return;
+    openPanelScheduled = true;
+    queueMicrotask(() => {
+      openPanelScheduled = false;
+      addOpenPanelButtons();
+    });
+  }
+
+  // The row holding X's Grok and ⋯ buttons: the caret's nearest ancestor with more than one button.
+  // Where the button goes: at the front of the icon group that holds X's ⋯ button. On x.com the
+  // name line holds the name and a column wrapper; inside the wrapper, a row holds X's Grok slot and
+  // its ⋯ slot. The group is the first row-laid-out element under the name line on the way to ⋯ (or
+  // the line's own child when nothing is laid out as a row). X may draw ⋯ first and add Grok a moment
+  // later, next to ⋯ or in front of this button; either way the button is moved back to the front.
+  // Posts without a name line get no button.
+  function openPanelSpot(caret, article) {
+    const path = [caret];
+    while (path[0].parentElement && path[0].parentElement !== article &&
+           !path[0].parentElement.querySelector('[data-testid="User-Name"]')) {
+      path.unshift(path[0].parentElement);
+    }
+    const line = path[0].parentElement;
+    if (!line || line === article) return null;
+    const depth = path.findIndex((element, index) => index < path.length - 1 && isRowLayout(element));
+    const row = depth >= 0 ? path[depth] : (path.length > 1 ? path[0] : line);
+    let before = path[path.indexOf(row) + 1] || caret;
+    while (before.previousElementSibling && isIconSlot(before.previousElementSibling)) {
+      before = before.previousElementSibling;
+    }
+    // The stepping passes over this button too, so a button already at the front is left alone.
+    return { row, before };
+  }
+
+  function isRowLayout(element) {
+    const style = getComputedStyle(element);
+    return (style.display === "flex" || style.display === "inline-flex") && style.flexDirection.startsWith("row");
+  }
+
+  function isIconSlot(element) {
+    if (element.hasAttribute(OPEN_PANEL_ATTR)) return true;
+    return (element.matches("button, [role=\"button\"]") || !!element.querySelector("button, [role=\"button\"]")) &&
+      !element.querySelector('a[href], [data-testid="User-Name"]');
+  }
+
+  function addOpenPanelButtons() {
+    if (classifyLocation() === "disallowed") return;
+    for (const caret of document.querySelectorAll('article[data-testid="tweet"] [data-testid="caret"]')) {
+      const article = caret.closest("article");
+      if (!article) continue;
+      const spot = openPanelSpot(caret, article);
+      if (!spot) continue;
+      const existing = article.querySelector(`[${OPEN_PANEL_ATTR}]`);
+      if (!existing) {
+        spot.row.insertBefore(makeOpenPanelButton(caret), spot.before);
+      } else if (spot.before !== existing) {
+        spot.row.insertBefore(existing, spot.before);
+      }
+    }
+  }
+
+  function makeOpenPanelButton(caret) {
+    const grey = getComputedStyle(caret.firstElementChild || caret).color || "rgb(113, 118, 123)";
+    const slot = document.createElement("div");
+    slot.setAttribute(OPEN_PANEL_ATTR, "");
+    slot.style.display = "flex";
+    slot.style.alignItems = "center";
+    const button = document.createElement("button");
+    button.type = "button";
+    button.title = "Open in New Panel";
+    button.setAttribute("aria-label", "Open in New Panel");
+    Object.assign(button.style, {
+      position: "relative", display: "flex", alignItems: "center", justifyContent: "center",
+      width: "19px", height: "20px", padding: "0", margin: "0", border: "0",
+      background: "transparent", color: grey, cursor: "pointer", outline: "none",
+    });
+    const halo = document.createElement("div");
+    Object.assign(halo.style, {
+      position: "absolute", left: "-8px", top: "-8px", right: "-8px", bottom: "-8px",
+      borderRadius: "9999px", background: "transparent", transition: "background-color 0.2s",
+      pointerEvents: "none",
+    });
+    const svgNS = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(svgNS, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("width", "18.75");
+    svg.setAttribute("height", "18.75");
+    svg.setAttribute("aria-hidden", "true");
+    const path = document.createElementNS(svgNS, "path");
+    path.setAttribute("d", OPEN_PANEL_SVG_PATH);
+    path.setAttribute("fill", "none");
+    path.setAttribute("stroke", "currentColor");
+    path.setAttribute("stroke-width", "1.75");
+    path.setAttribute("stroke-linecap", "round");
+    path.setAttribute("stroke-linejoin", "round");
+    svg.appendChild(path);
+    button.append(halo, svg);
+    button.addEventListener("pointerenter", () => {
+      button.style.color = "rgb(29, 155, 240)";
+      halo.style.background = "rgba(29, 155, 240, 0.1)";
+    });
+    button.addEventListener("pointerleave", () => {
+      button.style.color = grey;
+      halo.style.background = "transparent";
+    });
+    // The post's own click (open it here) must never see these.
+    for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup"]) {
+      button.addEventListener(type, (event) => event.stopPropagation());
+    }
+    button.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      // Read at click time: X reuses post cells while the feed scrolls.
+      const post = postURLOfArticle(button.closest("article"));
+      if (!post) return;
+      try {
+        window.webkit.messageHandlers.minimalX.postMessage({ kind: "openPostInPanel", post });
+      } catch (_err) {
+        // Ignore during teardown.
+      }
+    });
+    slot.appendChild(button);
+    return slot;
   }
 
   // Native post menus: a post's ⋯, Repost and Share buttons open X's menu as usual. It is hidden as it
