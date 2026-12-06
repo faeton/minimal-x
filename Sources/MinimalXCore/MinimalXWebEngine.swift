@@ -21,6 +21,8 @@ public struct MinimalXEngineOptions: Sendable {
     public var stallTimeoutSeconds: TimeInterval
     /// Plain clicks on a post's photos go to `onOpenPhotos` (the native viewer) instead of X's overlay.
     public var opensPhotosNatively: Bool
+    /// A post's ⋯ and Repost menus go to `onNativeMenu` (a native menu) instead of showing in the page.
+    public var opensMenusNatively: Bool
 
     public init(
         initialMinimalModeEnabled: Bool = true,
@@ -34,7 +36,8 @@ public struct MinimalXEngineOptions: Sendable {
         startCovered: Bool = true,
         autoRestoreMinimalAfterLogin: Bool = true,
         stallTimeoutSeconds: TimeInterval = 8.0,
-        opensPhotosNatively: Bool = false
+        opensPhotosNatively: Bool = false,
+        opensMenusNatively: Bool = false
     ) {
         self.initialMinimalModeEnabled = initialMinimalModeEnabled
         self.initialHideInlineComposer = initialHideInlineComposer
@@ -48,6 +51,7 @@ public struct MinimalXEngineOptions: Sendable {
         self.autoRestoreMinimalAfterLogin = autoRestoreMinimalAfterLogin
         self.stallTimeoutSeconds = stallTimeoutSeconds
         self.opensPhotosNatively = opensPhotosNatively
+        self.opensMenusNatively = opensMenusNatively
     }
 }
 
@@ -79,8 +83,18 @@ public final class MinimalXWebEngine: NSObject {
     public private(set) var contentRuleListInstalled: Bool
     /// The X post URL under the user's most recent right-click, if any.
     public private(set) var lastContextPostURL: URL?
+    /// The web link under the user's most recent right-click, if any.
+    public private(set) var lastContextLinkURL: URL?
+    /// The X photo under the user's most recent right-click, if any.
+    public private(set) var lastContextPhotoURL: URL?
 
     public var isContentCovered: Bool { revealGate.isContentCovered }
+
+    private func clearContextTarget() {
+        lastContextPostURL = nil
+        lastContextLinkURL = nil
+        lastContextPhotoURL = nil
+    }
     public var activePopupCount: Int { popupControllers.count }
 
     /// Called whenever navigation state, URL, minimal state, or telemetry changes.
@@ -112,6 +126,13 @@ public final class MinimalXWebEngine: NSObject {
     public var onOpenPhotos: ((XPhotoViewerRequest) -> Void)?
     /// A hover over a post's photo (only with `opensPhotosNatively`) so the app can prefetch before click.
     public var onPrefetchPhoto: ((URL) -> Void)?
+    /// A post's ⋯ or Repost menu, hidden in the page, to show natively (only with `opensMenusNatively`).
+    /// The app calls `beginNativeMenu` before showing it and `finishNativeMenu` after.
+    public var onNativeMenu: ((XNativeMenuRequest) -> Void)?
+    /// X's own Grok icon, read from its sidebar once per page (for the app's Grok tab).
+    public var onGrokIcon: ((XNavIcon) -> Void)?
+    /// Whether post menus currently open natively (`setOpensMenusNatively` changes it).
+    public private(set) var opensMenusNatively: Bool = false
 
     private let options: MinimalXEngineOptions
     private let compiledRuleList: WKContentRuleList?
@@ -185,7 +206,8 @@ public final class MinimalXWebEngine: NSObject {
             minimalEnabled: options.initialMinimalModeEnabled && ruleListInstalled,
             hideComposer: options.initialHideInlineComposer,
             layoutCSS: assets.layoutCSS,
-            opensPhotosNatively: options.opensPhotosNatively
+            opensPhotosNatively: options.opensPhotosNatively,
+            opensMenusNatively: options.opensMenusNatively
         )
         contentController.addUserScript(
             WKUserScript(
@@ -256,6 +278,7 @@ public final class MinimalXWebEngine: NSObject {
         childOptions.startCovered = startCovered
         // Popups (sign-in) keep X's own photo viewer: nothing listens for photos there.
         childOptions.opensPhotosNatively = false
+        childOptions.opensMenusNatively = false
 
         let childContentController = WKUserContentController()
         if let compiledRuleList {
@@ -328,6 +351,7 @@ public final class MinimalXWebEngine: NSObject {
         self.assets = assets
         self.compiledRuleList = compiledRuleList
         self.options = options
+        self.opensMenusNatively = options.opensMenusNatively
         self.revealGate = RevealGate(
             startCovered: options.startCovered,
             stallAfterCommit: options.revealStallSeconds,
@@ -549,6 +573,52 @@ public final class MinimalXWebEngine: NSObject {
         loadHome()
     }
 
+    /// Turns native post menus on or off at once in the loaded page and for later loads.
+    public func setOpensMenusNatively(_ enabled: Bool) {
+        guard enabled != opensMenusNatively else { return }
+        opensMenusNatively = enabled
+        reinstallUserScripts()
+        Task { [weak self] in
+            _ = try? await self?.webView.evaluateJavaScript(
+                "globalThis.__minimalXBridge && globalThis.__minimalXBridge.setNativeMenus ? globalThis.__minimalXBridge.setNativeMenus(\(enabled)) : 0;",
+                in: nil,
+                contentWorld: .defaultClient
+            )
+        }
+    }
+
+    /// Call right before showing a native menu: true when the page's menu is still hidden and waiting.
+    /// False means the page already shows its own menu; do not show the native one.
+    public func beginNativeMenu(_ id: String) async -> Bool {
+        let shown = try? await webView.callAsyncJavaScript(
+            "return globalThis.__minimalXBridge && globalThis.__minimalXBridge.nativeMenuShown ? globalThis.__minimalXBridge.nativeMenuShown(id) : false",
+            arguments: ["id": id],
+            in: nil,
+            contentWorld: .defaultClient
+        )
+        return shown as? Bool == true
+    }
+
+    /// Call when the native menu closes: picks item `choice` on the page's menu, or closes it (nil).
+    public func finishNativeMenu(_ id: String, choice: Int?) async {
+        _ = try? await webView.callAsyncJavaScript(
+            "return globalThis.__minimalXBridge && globalThis.__minimalXBridge.nativeMenuChoose ? globalThis.__minimalXBridge.nativeMenuChoose(id, index) : null",
+            arguments: ["id": id, "index": choice ?? -1],
+            in: nil,
+            contentWorld: .defaultClient
+        )
+    }
+
+    /// Shows the page's own menu instead (the app cannot show a native one).
+    public func cancelNativeMenu(_ id: String) async {
+        _ = try? await webView.callAsyncJavaScript(
+            "if (globalThis.__minimalXBridge && globalThis.__minimalXBridge.nativeMenuCancel) globalThis.__minimalXBridge.nativeMenuCancel(id);",
+            arguments: ["id": id],
+            in: nil,
+            contentWorld: .defaultClient
+        )
+    }
+
     public func scrollToTopSmart() async {
         _ = try? await webView.evaluateJavaScript(
             "globalThis.__minimalXBridge ? globalThis.__minimalXBridge.scrollToTopSmart() : window.scrollTo({ top: 0, behavior: 'smooth' });",
@@ -645,7 +715,7 @@ public final class MinimalXWebEngine: NSObject {
         }
 
         lastPageState = nil
-        lastContextPostURL = nil
+        clearContextTarget()
         isAtTop = true
         noteAuthOrSignedOutFlow()
         bannerDismissedForURL = nil
@@ -781,7 +851,8 @@ public final class MinimalXWebEngine: NSObject {
             minimalEnabled: effectiveMinimalEnabled,
             hideComposer: effectiveHideComposer,
             layoutCSS: assets.layoutCSS,
-            opensPhotosNatively: options.opensPhotosNatively
+            opensPhotosNatively: options.opensPhotosNatively,
+            opensMenusNatively: opensMenusNatively
         )
         contentController.addUserScript(
             WKUserScript(
@@ -844,7 +915,7 @@ public final class MinimalXWebEngine: NSObject {
 
         if previous != url?.absoluteString {
             bannerDismissedForURL = nil
-            lastContextPostURL = nil
+            clearContextTarget()
         }
 
         if let url {
@@ -1103,14 +1174,15 @@ public final class MinimalXWebEngine: NSObject {
         minimalEnabled: Bool,
         hideComposer: Bool,
         layoutCSS: String,
-        opensPhotosNatively: Bool
+        opensPhotosNatively: Bool,
+        opensMenusNatively: Bool = false
     ) -> String {
         let literal = jsonConfigObject(
             minimalEnabled: minimalEnabled,
             hideComposer: hideComposer,
             layoutCSS: layoutCSS
         )
-        return "globalThis.__minimalXInitialConfig = \(literal); globalThis.__minimalXInitialConfig.photoViewer = \(opensPhotosNatively);"
+        return "globalThis.__minimalXInitialConfig = \(literal); globalThis.__minimalXInitialConfig.photoViewer = \(opensPhotosNatively); globalThis.__minimalXInitialConfig.nativeMenus = \(opensMenusNatively);"
     }
 
     private static func jsonConfigObject(
@@ -1157,13 +1229,34 @@ extension MinimalXWebEngine: WKScriptMessageHandler {
         }
 
         if dictionary["kind"] as? String == "contextPost" {
-            if let raw = dictionary["post"] as? String,
-               let url = URL(string: raw),
-               XPhotoViewerRequest.isPostURL(url) {
-                lastContextPostURL = url
+            let post = (dictionary["post"] as? String).flatMap(URL.init(string:))
+            lastContextPostURL = post.flatMap { XPhotoViewerRequest.isPostURL($0) ? $0 : nil }
+            let link = (dictionary["link"] as? String).flatMap(URL.init(string:))
+            lastContextLinkURL = link.flatMap { ["http", "https"].contains($0.scheme?.lowercased() ?? "") ? $0 : nil }
+            let photo = (dictionary["image"] as? String).flatMap(URL.init(string:))
+            lastContextPhotoURL = photo.flatMap { XMediaURL.isPhoto($0) ? $0 : nil }
+            return
+        }
+
+        if dictionary["kind"] as? String == "nativeMenu" {
+            let id = dictionary["id"] as? String ?? ""
+            if opensMenusNatively, let onNativeMenu, let request = XNativeMenuRequest.parse(dictionary) {
+                onNativeMenu(request)
             } else {
-                lastContextPostURL = nil
+                Self.logger.notice("Post menu not shown natively; the page shows its own")
+                Task { await self.cancelNativeMenu(id) }
             }
+            return
+        }
+
+        if dictionary["kind"] as? String == "grokIcon" {
+            if let icon = XNavIcon.parse(dictionary) { onGrokIcon?(icon) }
+            return
+        }
+
+        if dictionary["kind"] as? String == "nativeMenuFallback" {
+            let reason = (dictionary["reason"] as? String).map { String($0.prefix(40)) } ?? "-"
+            Self.logger.notice("Post menu fell back to the page's own: \(reason, privacy: .public)")
             return
         }
 
@@ -1246,7 +1339,7 @@ extension MinimalXWebEngine: WKNavigationDelegate {
     public func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         guard webView === self.webView else { return }
         isAtTop = true
-        lastContextPostURL = nil
+        clearContextTarget()
         stallWatchdogTask?.cancel()
         stallWatchdogTask = nil
         if !effectiveMinimalEnabled && revealGate.isArmedForNextCommit {

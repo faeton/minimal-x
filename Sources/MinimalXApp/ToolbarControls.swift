@@ -158,10 +158,11 @@ final class PageSwitcherView: NSView {
         NSSize(width: Self.totalWidth, height: Self.height)
     }
 
-    /// Wide enough for the longest label beside two icon-only segments.
+    /// Wide enough for the longest label beside the other, icon-only segments.
     private static var totalWidth: CGFloat {
         let widest = XPageSection.allCases.map(SwitcherSegment.expandedWidth(for:)).max() ?? 0
-        return inset * 2 + gap * 2 + SwitcherSegment.compactWidth * 2 + widest
+        let others = CGFloat(XPageSection.allCases.count - 1)
+        return inset * 2 + gap * others + SwitcherSegment.compactWidth * others + widest
     }
 
     /// Marks the tab on screen and X's unread count.
@@ -367,10 +368,13 @@ private final class SwitcherSegment: NSView {
         wantsLayer = true
         layer?.masksToBounds = true
 
-        let config = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .regular)
-        iconView.image = NSImage(systemSymbolName: Self.symbol(for: section), accessibilityDescription: nil)?
-            .withSymbolConfiguration(config)
+        iconView.image = Self.icon(for: section)
         iconView.imageScaling = .scaleNone
+        if section == .grok {
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(grokIconDidChange(_:)), name: GrokIconStore.didChange, object: nil
+            )
+        }
         iconView.frame = NSRect(x: 0, y: 0, width: Self.iconSize, height: Self.iconSize)
 
         titleField.stringValue = Self.title(for: section)
@@ -525,9 +529,24 @@ private final class SwitcherSegment: NSView {
         toolTip = tip
     }
 
+    /// X's own Grok icon once a signed-in page has supplied it; system symbols otherwise.
+    private static func icon(for section: XPageSection) -> NSImage? {
+        if section == .grok, let grok = GrokIconStore.shared.image {
+            return grok
+        }
+        let config = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .regular)
+        return NSImage(systemSymbolName: symbol(for: section), accessibilityDescription: nil)?
+            .withSymbolConfiguration(config)
+    }
+
+    @objc private func grokIconDidChange(_ note: Notification) {
+        iconView.image = Self.icon(for: section)
+    }
+
     private static func symbol(for section: XPageSection) -> String {
         switch section {
         case .home: return "house"
+        case .grok: return "sparkle"
         case .notifications: return "bell"
         case .search: return "magnifyingglass"
         }
@@ -536,7 +555,8 @@ private final class SwitcherSegment: NSView {
     private static func title(for section: XPageSection) -> String {
         switch section {
         case .home: return "Home"
-        case .notifications: return "Notifications"
+        case .grok: return "Grok"
+        case .notifications: return "Alerts"
         case .search: return "Search"
         }
     }
@@ -544,7 +564,8 @@ private final class SwitcherSegment: NSView {
     private static func tooltip(for section: XPageSection) -> String {
         switch section {
         case .home: return "Home / Scroll to Top / Refresh (⌘⇧H)"
-        case .notifications: return "Notifications (⌘⇧N)"
+        case .grok: return "Grok / New Chat (⌘⇧G)"
+        case .notifications: return "Alerts (⌘⇧N)"
         case .search: return "Search (⌘⇧F)"
         }
     }

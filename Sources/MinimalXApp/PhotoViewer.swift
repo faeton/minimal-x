@@ -72,6 +72,46 @@ final class PhotoViewer: NSObject, QLPreviewPanelDataSource, QLPreviewPanelDeleg
         _ = download(large, priority: URLSessionTask.highPriority)
     }
 
+    /// Saves a photo at its original size (its `large` size when the original fails) to Downloads,
+    /// under a name that does not replace another file. Returns the saved file.
+    func saveToDownloads(_ previewURL: URL) async -> URL? {
+        let candidates = [XMediaURL.fullSize(previewURL), XMediaURL.large(previewURL), previewURL].compactMap { $0 }
+        var source: URL?
+        for remote in candidates {
+            if let file = await download(remote, priority: URLSessionTask.highPriority).value {
+                source = file
+                break
+            }
+        }
+        guard let source,
+              let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        let name = XMediaURL.fileName(for: candidates[0])
+        let base = (name as NSString).deletingPathExtension
+        let ext = (name as NSString).pathExtension
+        let fm = FileManager.default
+        var destination = downloads.appendingPathComponent(name)
+        var copy = 2
+        while fm.fileExists(atPath: destination.path) {
+            destination = downloads.appendingPathComponent("\(base) \(copy).\(ext)")
+            copy += 1
+        }
+        do {
+            try fm.copyItem(at: source, to: destination)
+            // The cached copy is read-only; the saved one belongs to the user.
+            try? fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: destination.path)
+        } catch {
+            return nil
+        }
+        // Bounces the Downloads stack in the Dock, as Safari does.
+        DistributedNotificationCenter.default().post(
+            name: Notification.Name("com.apple.DownloadFileFinished"),
+            object: destination.path
+        )
+        return destination
+    }
+
     /// Opens the post's photos in Quick Look, starting at the clicked one.
     func show(_ request: XPhotoViewerRequest) {
         generation &+= 1

@@ -4,6 +4,14 @@ A calm, native macOS reader for X (`x.com`) without browser clutter.
 
 Minimal X wraps the real X web app in a clean, dark-first window. It hides sidebars, trends, and upsells while keeping your "For You" and "Following" feeds, infinite scroll, and media playback intact.
 
+## What's New in 1.6.0
+
+- **Grok tab:** the column switcher now reads **Home, Grok, Alerts, Search**. Grok opens X's own Grok page and keeps your conversation when you switch away; choosing it again (or `⇧⌘G`) starts a new chat. Its icon is the one X shows in its own sidebar. Notifications is now labeled **Alerts**, which keeps the switcher compact.
+- **Instant tabs:** after Home appears, Grok, Alerts and Search load quietly in the background, one at a time and never while the page you are looking at is still loading, so switching to them is instant.
+- **Native post menus:** a post's **⋯**, **Repost** and **Share** buttons open real Mac menus with icons. Picking an item does exactly what X's item does. If anything goes wrong, X's own menu appears instead. Turn it off with **View ▸ Native Post Menus**.
+- **A cleaner right-click menu:** browser leftovers (Reload, Back, Open in New Window, Download…) are gone. Links offer **Open Link in New Column** or **Open Link in Browser**; photos offer **Save Image to Downloads** at full size.
+- **One place for each action:** sharing a post lives in its **Share** menu (Send via Chat, Copy link, Share post via …, **Open Post in Safari**); sharing the open page lives in the column's `•••` menu. Right-click is only about what is under the pointer.
+
 ## What's New in 1.5.1
 
 - **New columns load honestly:** a new column shows a small spinner until its own page is ready, instead of a picture of the old column followed by a reload. Opening a post waits for a slow connection rather than starting over.
@@ -17,7 +25,7 @@ Minimal X wraps the real X web app in a clean, dark-first window. It hides sideb
   - Carousels with up to 20 photos work, and the full original size swaps in when it is larger.
   - `⌘`-click, videos, and GIFs still go to X.
 - **Swipe sideways between columns** with two fingers when they do not all fit on screen.
-- **Share and Handoff:** Right-click a post to Share, Copy Link, or Open in Safari. **Share…** is in each column's `•••` menu for X pages. Handoff works for X pages.
+- **Share and Handoff:** **Share…** is in each column's `•••` menu for X pages, and Handoff works for X pages. (Since 1.6.0, a post's own sharing actions live in its **Share** menu.)
 - **Dock badge and alerts:** X's unread count shows on the Dock icon, with optional count-only notification alerts (click an alert to open Notifications; toggle in **View** or `•••`).
 - **Paste Link in New Panel (`⇧⌘V`):**
   - Copy an X link anywhere (Telegram, Mail…) and open it in Minimal X from the top of the `•••` menu or the **Navigate** menu.
@@ -32,7 +40,7 @@ Minimal X wraps the real X web app in a clean, dark-first window. It hides sideb
 
 - **Distraction-free reading:** Hides the left sidebar, trends, recommendations, Direct Messages drawer, Grok drawer, and Grok/Premium/Verified prompts. You can also hide the home composer independently while keeping reply boxes on threads.
 - **Side-by-side columns:** Open up to 5 X columns in one window (`⌘T` adds a column on the right; Option-click **New Column** adds one on the left). Each column keeps its own page, history, and scroll position.
-- **Live tabs:** Switch between **Home**, **Notifications**, and **Search** without reloading or losing your scroll position. Notifications shows your unread badge and refreshes quietly in the background.
+- **Live tabs:** Switch between **Home**, **Grok**, **Alerts** (notifications), and **Search** without reloading or losing your scroll position. They load in the background after Home, Alerts shows your unread badge and refreshes quietly in the background.
 - **Dark-first appearance:** Starts dark, syncs X's own theme with your **Dark**, **Light**, or **Use System Setting** choice, and keeps toolbar icons legible on any X theme.
 - **Deliberate trackpad pull-to-refresh and Smart Home:** Pull down on a trackpad with haptic feedback to refresh without accidental triggers. Clicking **Home** (or pressing `⇧⌘H`) scrolls smoothly to the top, refreshes when already at the top, or returns to Home from a post.
 - **Session restore:** Reopens your windows, columns, tabs, and settings on the next launch.

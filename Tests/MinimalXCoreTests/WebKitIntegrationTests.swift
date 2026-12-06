@@ -2373,6 +2373,7 @@ struct WebKitIntegrationTests {
               <div data-testid="cellInnerDiv">
                 <article data-testid="tweet" id="post-alice">
                   <a href="/alice/status/101" id="alice-time-link"><time>1h</time></a>
+                  <a href="https://t.co/AbC123" id="outside-link"><span>example.com/story</span></a>
                   <a href="/alice/status/101/photo/1" id="photo-1" style="display:block;width:200px;height:120px;">
                     <img src="https://pbs.twimg.com/media/Abc_123?format=jpg&name=small" alt="Sunset over sea" />
                   </a>
@@ -2470,6 +2471,22 @@ struct WebKitIntegrationTests {
         try await harness.waitUntil(timeoutSeconds: 2.0) {
             harness.engine.lastContextPostURL?.absoluteString == "https://x.com/alice/status/101"
         }
+        // ...with the link and photo under the click, for Open Link and Save Image to Downloads.
+        #expect(harness.engine.lastContextLinkURL?.absoluteString == "https://x.com/alice/status/101/photo/1")
+        #expect(harness.engine.lastContextPhotoURL?.absoluteString == "https://pbs.twimg.com/media/Abc_123?format=jpg&name=small")
+
+        // A link to another site reports the link and no photo.
+        _ = try await harness.engine.webView.evaluateJavaScript(#"""
+        (() => {
+          const el = document.querySelector('#outside-link span');
+          el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+        })()
+        """#, in: nil, contentWorld: .defaultClient)
+        try await harness.waitUntil(timeoutSeconds: 2.0) {
+            harness.engine.lastContextLinkURL?.absoluteString == "https://t.co/AbC123"
+        }
+        #expect(harness.engine.lastContextPhotoURL == nil)
+        #expect(harness.engine.lastContextPostURL?.absoluteString == "https://x.com/alice/status/101")
 
         // Right-clicking outside any post clears lastContextPostURL so context menus fall back to the page.
         _ = try await harness.engine.webView.evaluateJavaScript(#"""
@@ -2481,5 +2498,265 @@ struct WebKitIntegrationTests {
         try await harness.waitUntil(timeoutSeconds: 2.0) {
             harness.engine.lastContextPostURL == nil
         }
+        #expect(harness.engine.lastContextLinkURL == nil)
+        #expect(harness.engine.lastContextPhotoURL == nil)
+    }
+    @Test("Post ⋯ and Repost menus hide before paint, open natively, and fall back to X's menu")
+    func nativePostMenus() async throws {
+        let harness = try await FixtureHarness(
+            options: MinimalXEngineOptions(
+                initialMinimalModeEnabled: true,
+                initialHideInlineComposer: true,
+                healthCheckDelaySeconds: 0,
+                isInspectable: false,
+                presentPopupWindows: false,
+                ruleListIdentifier: "local.minimalx.menus.\(UUID().uuidString)",
+                opensMenusNatively: true
+            )
+        )
+        defer { harness.cleanup() }
+
+        var received: [XNativeMenuRequest] = []
+        harness.engine.onNativeMenu = { received.append($0) }
+
+        // X's markup as read from x.com: the menu opens in #layers next to a full-screen backdrop.
+        let html = """
+        <!doctype html><html><head>\(Self.strictCSPMeta)</head><body>
+          <div id="react-root">
+            <header role="banner"><button data-testid="SideNav_AccountSwitcher_Button">Me</button></header>
+            <main role="main"><div>
+              <div data-testid="primaryColumn">
+                <div role="tablist"><div role="tab" aria-selected="true">For you</div></div>
+                <div data-testid="cellInnerDiv">
+                  <article data-testid="tweet">
+                    <a href="/alice/status/101"><time>1h</time></a>
+                    <button id="other-menu" aria-haspopup="menu" aria-expanded="false">Grok</button>
+                    <div role="group">
+                      <button data-testid="retweet" aria-haspopup="menu" aria-expanded="false">Repost</button>
+                      <button aria-label="Share post" aria-haspopup="menu" aria-expanded="false">Share</button>
+                    </div>
+                    <button data-testid="caret" aria-label="More" aria-haspopup="menu" aria-expanded="false">⋯</button>
+                  </article>
+                </div>
+              </div>
+            </div></main>
+            <div id="layers"></div>
+          </div>
+        </body></html>
+        """
+        try await harness.loadFixture(html: html, url: "https://x.com/home")
+
+        // X's own behavior, installed in the page's world (the fixture's CSP blocks page scripts).
+        _ = try await harness.engine.webView.evaluateJavaScript(#"""
+        (() => {
+          window.__picked = [];
+          window.__stuck = false;
+          const menus = {
+            caret: '<div role="menuitem" tabindex="0"><span>Not interested in this post</span></div>' +
+                   '<div role="menuitem" tabindex="0" data-testid="block"><span>Block @alice</span></div>' +
+                   '<a role="menuitem" href="/i/lists/add_member"><span>Add/remove from Lists</span></a>',
+            retweet: '<div role="menuitem" tabindex="0" data-testid="retweetConfirm"><span>Repost</span></div>' +
+                     '<a role="menuitem" href="/compose/post"><span>Quote</span></a>',
+            other: '<div role="menuitem" tabindex="0"><span>Ask Grok</span></div>',
+            share: '<div role="menuitem" tabindex="0"><span>Send via Chat</span></div>' +
+                   '<div role="menuitem" tabindex="0"><span>Copy link</span></div>' +
+                   '<div role="menuitem" tabindex="0"><span>Share post via …</span></div>',
+          };
+          window.__activation = [];
+          const wire = (button, key) => button.addEventListener('click', () => {
+            if (button.getAttribute('aria-expanded') === 'true') {
+              if (!window.__stuck) button.__close();
+              return;
+            }
+            button.setAttribute('aria-expanded', 'true');
+            const layer = document.createElement('div');
+            layer.innerHTML = '<div><div role="group"><div><div class="backdrop"></div><div role="menu">' + menus[key] + '</div></div></div></div>';
+            const close = () => { layer.remove(); button.setAttribute('aria-expanded', 'false'); };
+            button.__close = close;
+            layer.querySelector('.backdrop').addEventListener('click', () => { if (!window.__stuck) close(); });
+            for (const item of layer.querySelectorAll('[role="menuitem"]')) {
+              item.addEventListener('click', (event) => {
+                event.preventDefault();
+                // Copy link and Share via need the user's click (clipboard, navigator.share).
+                window.__activation.push(navigator.userActivation ? navigator.userActivation.isActive : 'unknown');
+                window.__picked.push(item.textContent);
+                close();
+              });
+            }
+            document.getElementById('layers').appendChild(layer);
+          });
+          wire(document.querySelector('[data-testid="caret"]'), 'caret');
+          wire(document.querySelector('[data-testid="retweet"]'), 'retweet');
+          wire(document.getElementById('other-menu'), 'other');
+          wire(document.querySelector('[aria-label="Share post"]'), 'share');
+        })()
+        """#, in: nil, contentWorld: .page)
+
+        // Clicks a button the way X sees it and reports the menu's opacity before anything could paint.
+        func open(_ selector: String) async throws -> [String: Any] {
+            let raw = try await harness.engine.webView.callAsyncJavaScript(#"""
+            const button = document.querySelector(selector);
+            button.click();
+            const atMicrotask = await new Promise((resolve) => queueMicrotask(() => {
+              const menu = document.querySelector('#layers [role="menu"]');
+              resolve(menu ? getComputedStyle(menu).opacity : 'none');
+            }));
+            return { atMicrotask, expanded: button.getAttribute('aria-expanded') };
+            """#, arguments: ["selector": selector], in: nil, contentWorld: .page)
+            return try #require(raw as? [String: Any])
+        }
+        func pageState() async throws -> [String: Any] {
+            let raw = try await harness.engine.webView.evaluateJavaScript(#"""
+            (() => {
+              const menu = document.querySelector('#layers [role="menu"]');
+              return { open: !!menu, opacity: menu ? getComputedStyle(menu).opacity : 'none', picked: window.__picked.join('|') };
+            })()
+            """#, in: nil, contentWorld: .page)
+            return try #require(raw as? [String: Any])
+        }
+
+        // 1. The ⋯ menu is hidden before paint and sent to the app with its items and button.
+        let opened = try await open(#"[data-testid="caret"]"#)
+        #expect(opened["atMicrotask"] as? String == "0")
+        try await harness.waitUntil(timeoutSeconds: 2.0) { received.count == 1 }
+        let caretMenu = try #require(received.last)
+        #expect(caretMenu.items.map(\.title) == ["Not interested in this post", "Block @alice", "Add/remove from Lists"])
+        #expect(caretMenu.items[1].testID == "block")
+        #expect(caretMenu.items.map(\.symbolName) == ["hand.thumbsdown", "nosign", "list.bullet"])
+        #expect(caretMenu.anchor.width > 0 && caretMenu.anchor.height > 0)
+        #expect(caretMenu.isShareMenu == false)
+        #expect(caretMenu.postURL?.absoluteString == "https://x.com/alice/status/101")
+
+        // 2. A pick clicks X's real item; X closes its menu.
+        #expect(await harness.engine.beginNativeMenu(caretMenu.id))
+        await harness.engine.finishNativeMenu(caretMenu.id, choice: 1)
+        try await harness.waitUntil(timeoutSeconds: 2.0) { (try? await pageState())?["open"] as? Bool == false }
+        #expect(try await pageState()["picked"] as? String == "Block @alice")
+
+        // 3. Dismissing closes X's menu through its button, picking nothing.
+        _ = try await open(#"[data-testid="caret"]"#)
+        try await harness.waitUntil(timeoutSeconds: 2.0) { received.count == 2 }
+        let dismissed = try #require(received.last)
+        #expect(await harness.engine.beginNativeMenu(dismissed.id))
+        await harness.engine.finishNativeMenu(dismissed.id, choice: nil)
+        try await harness.waitUntil(timeoutSeconds: 2.0) { (try? await pageState())?["open"] as? Bool == false }
+        #expect(try await pageState()["picked"] as? String == "Block @alice")
+
+        // 4. Repost: same path; the menu's items keep X's ids.
+        _ = try await open(#"[data-testid="retweet"]"#)
+        try await harness.waitUntil(timeoutSeconds: 2.0) { received.count == 3 }
+        let repost = try #require(received.last)
+        #expect(repost.items.map(\.title) == ["Repost", "Quote"])
+        #expect(repost.items.map(\.symbolName) == ["arrow.2.squarepath", "quote.bubble"])
+        #expect(await harness.engine.beginNativeMenu(repost.id))
+        await harness.engine.finishNativeMenu(repost.id, choice: 0)
+        try await harness.waitUntil(timeoutSeconds: 2.0) { (try? await pageState())?["open"] as? Bool == false }
+        #expect(try await pageState()["picked"] as? String == "Block @alice|Repost")
+
+        // 4b. Share: the button without a test id; the picked item runs with the user's click.
+        let shareOpened = try await open(#"[aria-label="Share post"]"#)
+        #expect(shareOpened["atMicrotask"] as? String == "0")
+        try await harness.waitUntil(timeoutSeconds: 2.0) { received.count == 4 }
+        let share = try #require(received.last)
+        #expect(share.items.map(\.title) == ["Send via Chat", "Copy link", "Share post via …"])
+        #expect(share.items.map(\.symbolName) == ["bubble", "link", "square.and.arrow.up"])
+        // The app adds Open Post in Safari to this menu: it knows it is the Share menu and its post.
+        #expect(share.isShareMenu)
+        #expect(share.postURL?.absoluteString == "https://x.com/alice/status/101")
+        #expect(await harness.engine.beginNativeMenu(share.id))
+        await harness.engine.finishNativeMenu(share.id, choice: 1)
+        try await harness.waitUntil(timeoutSeconds: 2.0) { (try? await pageState())?["open"] as? Bool == false }
+        #expect(try await pageState()["picked"] as? String == "Block @alice|Repost|Copy link")
+        let activation = try await harness.engine.webView.evaluateJavaScript("String(window.__activation[window.__activation.length - 1])", in: nil, contentWorld: .page) as? String
+        #expect(activation == "true")
+
+        // 5. No answer from the app: X's menu shows again within about a second, and stays usable.
+        _ = try await open(#"[data-testid="caret"]"#)
+        try await harness.waitUntil(timeoutSeconds: 2.0) { received.count == 5 }
+        let unanswered = try #require(received.last)
+        try await harness.waitUntil(timeoutSeconds: 2.5) { (try? await pageState())?["opacity"] as? String == "1" }
+        #expect(try await pageState()["open"] as? Bool == true)
+        #expect(await harness.engine.beginNativeMenu(unanswered.id) == false)
+        _ = try await open(#"[data-testid="caret"]"#)
+        try await harness.waitUntil(timeoutSeconds: 2.0) { (try? await pageState())?["open"] as? Bool == false }
+
+        // 6. A menu that does not close is shown again, never left open but hidden.
+        _ = try await harness.engine.webView.evaluateJavaScript("window.__stuck = true", in: nil, contentWorld: .page)
+        _ = try await open(#"[data-testid="caret"]"#)
+        try await harness.waitUntil(timeoutSeconds: 2.0) { received.count == 6 }
+        let stuck = try #require(received.last)
+        #expect(await harness.engine.beginNativeMenu(stuck.id))
+        await harness.engine.finishNativeMenu(stuck.id, choice: nil)
+        try await harness.waitUntil(timeoutSeconds: 2.0) { (try? await pageState())?["opacity"] as? String == "1" }
+        _ = try await harness.engine.webView.evaluateJavaScript(
+            "window.__stuck = false; document.querySelector('[data-testid=\"caret\"]').__close()",
+            in: nil, contentWorld: .page
+        )
+
+        // 7. Other menus stay X's own.
+        let other = try await open("#other-menu")
+        #expect(other["atMicrotask"] as? String == "1")
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        #expect(received.count == 6)
+        _ = try await open("#other-menu")
+
+        // 8. With the app unable to show it (no handler), X's menu shows again at once.
+        harness.engine.onNativeMenu = nil
+        _ = try await open(#"[data-testid="caret"]"#)
+        try await harness.waitUntil(timeoutSeconds: 0.6) { (try? await pageState())?["opacity"] as? String == "1" }
+        _ = try await open(#"[data-testid="caret"]"#)
+        harness.engine.onNativeMenu = { received.append($0) }
+
+        // 9. Turned off: X's menu shows as usual.
+        harness.engine.setOpensMenusNatively(false)
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        let off = try await open(#"[data-testid="caret"]"#)
+        #expect(off["atMicrotask"] as? String == "1")
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        #expect(received.count == 6)
+    }
+    @Test("Reports the icon of X's own sidebar Grok link once per page")
+    func reportsGrokSidebarIcon() async throws {
+        let harness = try await FixtureHarness(
+            options: MinimalXEngineOptions(
+                initialMinimalModeEnabled: true,
+                initialHideInlineComposer: true,
+                healthCheckDelaySeconds: 0,
+                isInspectable: false,
+                presentPopupWindows: false,
+                ruleListIdentifier: "local.minimalx.grokicon.\(UUID().uuidString)"
+            )
+        )
+        defer { harness.cleanup() }
+        var icons: [XNavIcon] = []
+        harness.engine.onGrokIcon = { icons.append($0) }
+
+        // A made-up shape stands in for X's icon.
+        let html = """
+        <!doctype html><html><head>\(Self.strictCSPMeta)</head><body>
+          <header role="banner">
+            <button data-testid="SideNav_AccountSwitcher_Button">Me</button>
+            <nav><a href="/i/grok" aria-label="Grok"><svg viewBox="0 0 24 24"><path d="M2 2h20v20H2z"></path></svg></a></nav>
+          </header>
+          <main role="main"><div data-testid="primaryColumn">
+            <div role="tablist"><div role="tab" aria-selected="true">For you</div></div>
+          </div></main>
+        </body></html>
+        """
+        try await harness.loadFixture(html: html, url: "https://x.com/home")
+        try await harness.waitUntil(timeoutSeconds: 2.0) { !icons.isEmpty }
+        #expect(icons.first == XNavIcon(viewBox: "0 0 24 24", pathData: "M2 2h20v20H2z"))
+        _ = await harness.engine.evaluateMinimalBridge(trigger: "again")
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        #expect(icons.count == 1)
+
+        // X draws a selected variant on the Grok page and for a link marked current: never read those.
+        try await harness.loadFixture(html: html, url: "https://x.com/i/grok")
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        #expect(icons.count == 1)
+        let currentLink = html.replacingOccurrences(of: #"aria-label="Grok""#, with: #"aria-label="Grok" aria-current="page""#)
+        try await harness.loadFixture(html: currentLink, url: "https://x.com/home")
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        #expect(icons.count == 1)
     }
 }

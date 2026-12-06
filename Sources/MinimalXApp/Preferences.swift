@@ -12,6 +12,7 @@ final class MinimalXPreferences {
         static let didSeedV1DarkCookie = "didSeedV1DarkCookie"
         static let windowSession = "windowSession"
         static let notificationAlertsEnabled = "notificationAlertsEnabled"
+        static let nativeMenusEnabled = "nativeMenusEnabled"
     }
 
     private let defaults: UserDefaults
@@ -80,6 +81,12 @@ final class MinimalXPreferences {
         }
     }
 
+    /// A post's ⋯ and Repost menus open as native menus (on unless turned off).
+    var nativeMenusEnabled: Bool {
+        get { defaults.object(forKey: Keys.nativeMenusEnabled) as? Bool ?? true }
+        set { defaults.set(newValue, forKey: Keys.nativeMenusEnabled) }
+    }
+
     var webInspectorEnabled: Bool {
         get {
             if defaults.object(forKey: Keys.webInspectorEnabled) == nil {
@@ -95,4 +102,9 @@ final class MinimalXPreferences {
             defaults.set(newValue, forKey: Keys.webInspectorEnabled)
         }
     }
+}
+
+extension Notification.Name {
+    /// Posted when View > Native Post Menus changes; every column updates its pages.
+    static let minimalXNativeMenusDidChange = Notification.Name("local.minimalx.nativeMenusDidChange")
 }

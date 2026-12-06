@@ -2,22 +2,26 @@ import AppKit
 import MinimalXCore
 import OSLog
 
-/// The app-wide Notifications and Search pages.
+/// The app-wide Grok, Notifications (Alerts) and Search pages.
 ///
 /// Every column keeps its own Home page, but Notifications and Search show the same thing everywhere,
 /// so the app keeps one live page for each and lends it to whichever column shows that tab. The
 /// column holding a page keeps its web view (on screen or hidden); when another column asks for it,
 /// the holder lets go first and, if it was showing that tab, falls back to its own Home.
 ///
-/// Memory: one page per column plus at most two shared pages. Notifications is preloaded once, a few
-/// seconds after the first signed-in feed appears, and reloads quietly every five minutes while no
-/// column shows it. Search starts the first time it is chosen.
+/// Memory: one page per column plus at most three shared pages. A few seconds after the first
+/// signed-in feed appears, Grok, Notifications and Search load hidden, one at a time, so switching
+/// to them is instant. Notifications reloads quietly every five minutes while no column shows it.
 @MainActor
 final class SharedTabPages {
     static let shared = SharedTabPages()
 
     private static let logger = Logger(subsystem: "local.minimalx.app", category: "App")
     private static let preloadDelay: TimeInterval = 3
+    /// Hidden preloads, in this order, one at a time (the connection may be slow).
+    static let preloadOrder: [XPageSection] = [.grok, .notifications, .search]
+    /// Longest wait for one preloaded page before the next starts.
+    private static let preloadStepLimit: TimeInterval = 30
 
     private struct WeakColumn {
         weak var column: ColumnController?
@@ -30,6 +34,8 @@ final class SharedTabPages {
     private var loadedAt: [XPageSection: Date] = [:]
     private var refreshTimer: Timer?
     private var didSchedulePreload = false
+    /// Bumped by `reset()` so a running preload queue stops.
+    private var preloadGeneration = 0
 
     static func isShared(_ tab: XPageSection) -> Bool {
         tab != .home
@@ -124,23 +130,45 @@ final class SharedTabPages {
         refreshTimer?.invalidate()
         refreshTimer = nil
         didSchedulePreload = false
+        preloadGeneration += 1
     }
 
-    /// Preloads Notifications once, shortly after a column first shows a signed-in feed.
-    func preloadNotificationsIfNeeded(from column: ColumnController) {
-        guard !didSchedulePreload, engines[.notifications] == nil, !creating.contains(.notifications) else { return }
+    /// Preloads Grok, Notifications and Search once, shortly after a column first shows a signed-in
+    /// feed: hidden, one at a time, each after the previous has loaded (or 30 s) and never while a
+    /// page on screen is still loading. A tab already started (chosen meanwhile) is skipped.
+    func preloadSharedTabsIfNeeded(from column: ColumnController) {
+        guard !didSchedulePreload else { return }
         didSchedulePreload = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.preloadDelay) { [weak self, weak column] in
-            MainActor.assumeIsolated {
-                guard let self else { return }
+        let generation = preloadGeneration
+        Task { @MainActor [weak self, weak column] in
+            try? await Task.sleep(for: .seconds(Self.preloadDelay))
+            for tab in Self.preloadOrder {
+                while WarmColumnPage.isAnyVisiblePageLoading {
+                    try? await Task.sleep(for: .milliseconds(500))
+                }
+                guard let self, self.preloadGeneration == generation else { return }
                 guard let column else {
                     // The column closed meanwhile: let the next feed that appears schedule it again.
                     self.didSchedulePreload = false
                     return
                 }
-                guard self.engines[.notifications] == nil, !self.creating.contains(.notifications) else { return }
-                Self.logger.notice("Preloading the shared Notifications page")
-                column.preloadSharedTab(.notifications)
+                guard self.engines[tab] == nil, !self.creating.contains(tab) else { continue }
+                Self.logger.notice("Preloading the shared \(tab.rawValue, privacy: .public) page")
+                column.preloadSharedTab(tab)
+                await self.waitForPreload(of: tab)
+            }
+        }
+    }
+
+    /// Returns once the preloaded page has loaded and revealed, failed to start, or took too long.
+    private func waitForPreload(of tab: XPageSection) async {
+        let started = Date()
+        while Date().timeIntervalSince(started) < Self.preloadStepLimit {
+            try? await Task.sleep(for: .milliseconds(500))
+            if let engine = engines[tab] {
+                if !engine.isLoading, !engine.isContentCovered { return }
+            } else if !creating.contains(tab) {
+                return
             }
         }
     }

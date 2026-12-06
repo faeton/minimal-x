@@ -596,12 +596,21 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
 
     @objc func navigateHome(_ sender: Any?) { activeColumn?.navigateHome(sender) }
     @objc func openNotifications(_ sender: Any?) { activeColumn?.openNotifications(sender) }
+    @objc func openGrok(_ sender: Any?) { activeColumn?.openGrok(sender) }
     @objc func openSearch(_ sender: Any?) { activeColumn?.openSearch(sender) }
     @objc func navigateBack(_ sender: Any?) { activeColumn?.navigateBack() }
     @objc func navigateForward(_ sender: Any?) { activeColumn?.navigateForward() }
     @objc func reloadPage(_ sender: Any?) { activeColumn?.reloadPage() }
     @objc func toggleMinimalMode(_ sender: Any?) { activeColumn?.toggleMinimalMode(sender) }
     @objc func toggleHideInlineComposer(_ sender: Any?) { activeColumn?.toggleHideInlineComposer(sender) }
+    var isNativeMenusEnabled: Bool { preferences.nativeMenusEnabled }
+
+    @objc func toggleNativeMenus(_ sender: Any?) {
+        preferences.nativeMenusEnabled.toggle()
+        NotificationCenter.default.post(name: .minimalXNativeMenusDidChange, object: nil)
+        onMenuStateNeedsUpdate?()
+    }
+
     @objc func toggleNotificationAlerts(_ sender: Any?) {
         preferences.notificationAlertsEnabled.toggle()
         onMenuStateNeedsUpdate?()

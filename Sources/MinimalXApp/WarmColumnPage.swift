@@ -52,7 +52,8 @@ final class WarmColumnPage {
         }
     }
 
-    private static var isAnyVisiblePageLoading: Bool {
+    /// True while a page on screen in any window is still loading.
+    static var isAnyVisiblePageLoading: Bool {
         NSApp.windows.contains { window in
             window.isVisible && (window.windowController as? MainWindowController)?.isAnyColumnLoading == true
         }

@@ -8,6 +8,7 @@ final class MainMenuBuilder {
     private(set) var minimalModeItem: NSMenuItem?
     private(set) var hideComposerItem: NSMenuItem?
     private(set) var notificationAlertsItem: NSMenuItem?
+    private(set) var nativeMenusItem: NSMenuItem?
     private(set) var webInspectorItem: NSMenuItem?
     private var appearanceItems: [MinimalXAppearance: NSMenuItem] = [:]
 
@@ -90,6 +91,15 @@ final class MainMenuBuilder {
         notificationAlertsItem = notificationAlerts
         viewMenu.addItem(notificationAlerts)
 
+        let nativeMenus = NSMenuItem(
+            title: "Native Post Menus",
+            action: #selector(MainWindowController.toggleNativeMenus(_:)),
+            keyEquivalent: ""
+        )
+        nativeMenus.toolTip = "Show a post’s ⋯ and Repost menus as Mac menus"
+        nativeMenusItem = nativeMenus
+        viewMenu.addItem(nativeMenus)
+
         let appearanceMenuItem = NSMenuItem(title: "Appearance", action: nil, keyEquivalent: "")
         let appearanceMenu = NSMenu(title: "Appearance")
         appearanceItems.removeAll()
@@ -151,8 +161,16 @@ final class MainMenuBuilder {
         home.keyEquivalentModifierMask = [.command, .shift]
         navMenu.addItem(home)
 
+        let grok = NSMenuItem(
+            title: "Grok",
+            action: #selector(MainWindowController.openGrok(_:)),
+            keyEquivalent: "G"
+        )
+        grok.keyEquivalentModifierMask = [.command, .shift]
+        navMenu.addItem(grok)
+
         let notifications = NSMenuItem(
-            title: "Notifications",
+            title: "Alerts",
             action: #selector(MainWindowController.openNotifications(_:)),
             keyEquivalent: "N"
         )
@@ -233,6 +251,7 @@ final class MainMenuBuilder {
         minimalModeItem?.state = controller.isMinimalModeEnabled ? .on : .off
         hideComposerItem?.state = controller.isHideInlineComposerEnabled ? .on : .off
         notificationAlertsItem?.state = controller.isNotificationAlertsEnabled ? .on : .off
+        nativeMenusItem?.state = controller.isNativeMenusEnabled ? .on : .off
         webInspectorItem?.state = controller.isWebInspectorEnabled ? .on : .off
         for (option, item) in appearanceItems {
             item.state = (option == controller.currentAppearance) ? .on : .off

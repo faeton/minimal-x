@@ -73,9 +73,9 @@ final class ColumnController: NSObject {
     private var isTornDown = false
     private var lastLoggedNavigationSignature = ""
     private var lastLoggedBadge: String?
-    private var contextMenuShareURL: URL?
-    private var contextMenuClickPoint: NSPoint?
-    private weak var contextMenuWebView: NSView?
+    private var nativeMenusObserver: NSObjectProtocol?
+    private var contextMenuLinkURL: URL?
+    private var contextMenuPhotoURL: URL?
 
     // Tabs: switching shows an already-live page, so it never reloads and each tab keeps its scroll
     // position and history. Home is this column's own page. Notifications and Search are the app's
@@ -115,6 +115,16 @@ final class ColumnController: NSObject {
         super.init()
         buildViews()
         wireBannerActions()
+        nativeMenusObserver = NotificationCenter.default.addObserver(
+            forName: .minimalXNativeMenusDidChange, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                for tabEngine in self.allEngines {
+                    tabEngine.setOpensMenusNatively(self.preferences.nativeMenusEnabled)
+                }
+            }
+        }
         if let existingEngine {
             attachEngine(existingEngine, tab: active)
         } else if SharedTabPages.isShared(active), let shared = sharedPages.take(active, for: self) {
@@ -267,6 +277,10 @@ final class ColumnController: NSObject {
 
     func tearDown() {
         isTornDown = true
+        if let nativeMenusObserver {
+            NotificationCenter.default.removeObserver(nativeMenusObserver)
+            self.nativeMenusObserver = nil
+        }
         // Shared pages outlive the column; only its own Home page closes.
         sharedPages.columnWillClose(self)
         if let home = tabEngines[.home] {
@@ -292,6 +306,9 @@ final class ColumnController: NSObject {
             switch tab {
             case .home:
                 engine?.smartHome()
+            case .grok:
+                // Back to a new chat (from a conversation) through X's router.
+                Task { [weak self] in await self?.engine?.showLoadedPage(XURLPolicy.grokURL) }
             case .notifications:
                 Task { [weak self] in await self?.engine?.openNotifications() }
             case .search:
@@ -454,6 +471,10 @@ final class ColumnController: NSObject {
         selectTab(.notifications)
     }
 
+    @objc func openGrok(_ sender: Any?) {
+        selectTab(.grok)
+    }
+
     @objc func openSearch(_ sender: Any?) {
         selectTab(.search)
     }
@@ -607,56 +628,66 @@ final class ColumnController: NSObject {
         picker.show(relativeTo: moreButton.bounds, of: moreButton, preferredEdge: .maxY)
     }
 
-    @objc private func shareContextTarget(_ sender: Any?) {
-        guard let url = contextMenuShareURL, let anchorView = contextMenuWebView else { return }
-        let point = contextMenuClickPoint ?? NSPoint(x: anchorView.bounds.midX, y: anchorView.bounds.midY)
-        let rect = NSRect(x: point.x, y: point.y, width: 1, height: 1)
-        let picker = NSSharingServicePicker(items: [url])
-        picker.show(relativeTo: rect, of: anchorView, preferredEdge: .minY)
+    /// The link under the last right-click: an X page opens as a new column, anything else in the browser.
+    @objc private func openContextLink(_ sender: Any?) {
+        guard let link = contextMenuLinkURL else { return }
+        if let page = XURLPolicy.xPage(for: link) {
+            host?.column(self, openURLInNewWindow: page)
+        } else if XURLPolicy.isOutboundShortener(link) {
+            LinkRouter.openFromX(link) { [weak self] page in
+                guard let self else { return }
+                self.host?.column(self, openURLInNewWindow: page)
+            }
+        } else {
+            LinkRouter.openOutside(link)
+        }
     }
 
-    @objc private func copyContextTargetLink(_ sender: Any?) {
-        guard let url = contextMenuShareURL else { return }
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(url.absoluteString, forType: .string)
-        pasteboard.setString(url.absoluteString, forType: .URL)
+    @objc private func saveContextPhoto(_ sender: Any?) {
+        guard let photo = contextMenuPhotoURL else { return }
+        Task { @MainActor [weak self] in
+            let saved = await PhotoViewer.shared.saveToDownloads(photo)
+            self?.showNote(saved == nil ? "Couldn’t save the image" : "Saved to Downloads")
+        }
     }
 
-    @objc private func openContextTargetInSafari(_ sender: Any?) {
-        guard let url = contextMenuShareURL else { return }
-        LinkRouter.openOutside(url)
-    }
-
+    /// Right-click is about what is under the pointer: WebKit's browser items (Reload, Back, Open in
+    /// New Window, Download…, Share) make way for the app's Open Link and Save Image. Text, spelling,
+    /// Look Up, Translate, video items and anything WebKit adds later stay as they are. Sharing a post
+    /// lives in its Share menu, and sharing the page in the column's ••• menu.
     private func populateContextMenu(_ menu: NSMenu, event: NSEvent, engine: MinimalXWebEngine) {
-        guard let target = XSharePolicy.shareTarget(
-            contextPost: engine.lastContextPostURL,
-            currentPage: engine.currentURL
-        ) else {
-            contextMenuShareURL = nil
-            contextMenuClickPoint = nil
-            contextMenuWebView = nil
-            return
+        let link = engine.lastContextLinkURL
+        let photo = engine.lastContextPhotoURL
+        contextMenuLinkURL = link
+        contextMenuPhotoURL = photo
+
+        let original = menu.items
+        let rows = XContextMenuPolicy.rows(
+            for: original.map { $0.isSeparatorItem ? .separator : .item($0.identifier?.rawValue) },
+            canOpenLink: link != nil,
+            canSaveImage: photo != nil,
+            showsInspector: isWebInspectorEnabled
+        )
+        menu.removeAllItems()
+        for row in rows {
+            switch row {
+            case .webKit(let index):
+                menu.addItem(original[index])
+            case .separator:
+                menu.addItem(.separator())
+            case .openLink:
+                let opensInColumn = link.flatMap(XURLPolicy.xPage(for:)) != nil
+                let title = opensInColumn ? "Open Link in New Column" : "Open Link in Browser"
+                let item = NSMenuItem(title: title, action: #selector(openContextLink(_:)), keyEquivalent: "")
+                item.target = self
+                menu.addItem(item)
+            case .saveImage:
+                let item = NSMenuItem(title: "Save Image to Downloads", action: #selector(saveContextPhoto(_:)), keyEquivalent: "")
+                item.target = self
+                menu.addItem(item)
+            }
         }
-        contextMenuShareURL = target.url
-        contextMenuWebView = engine.webView
-        contextMenuClickPoint = engine.webView.convert(event.locationInWindow, from: nil)
 
-        let noun = target.isPost ? "Post" : "Page"
-        if !menu.items.isEmpty {
-            menu.addItem(.separator())
-        }
-        let shareItem = NSMenuItem(title: "Share \(noun)…", action: #selector(shareContextTarget(_:)), keyEquivalent: "")
-        shareItem.target = self
-        menu.addItem(shareItem)
-
-        let copyItem = NSMenuItem(title: "Copy \(noun) Link", action: #selector(copyContextTargetLink(_:)), keyEquivalent: "")
-        copyItem.target = self
-        menu.addItem(copyItem)
-
-        let safariItem = NSMenuItem(title: "Open \(noun) in Safari", action: #selector(openContextTargetInSafari(_:)), keyEquivalent: "")
-        safariItem.target = self
-        menu.addItem(safariItem)
     }
 
     @objc private func selectDarkAppearance(_ sender: Any?) { host?.columnRequestsAppearance(.dark) }
@@ -797,7 +828,8 @@ final class ColumnController: NSObject {
             isInspectable: preferences.webInspectorEnabled,
             presentPopupWindows: true,
             autoRestoreMinimalAfterLogin: !launchForcedFullX,
-            opensPhotosNatively: true
+            opensPhotosNatively: true,
+            opensMenusNatively: preferences.nativeMenusEnabled
         )
     }
 
@@ -931,6 +963,17 @@ final class ColumnController: NSObject {
             guard let self, let created, self.isOnScreen(created) else { return }
             PhotoViewer.shared.prefetch(previewURL: url)
         }
+        created.onGrokIcon = { icon in GrokIconStore.shared.update(icon) }
+        // A preloaded page may have started before View > Native Post Menus changed.
+        created.setOpensMenusNatively(preferences.nativeMenusEnabled)
+        created.onNativeMenu = { [weak self, weak created] request in
+            guard let created else { return }
+            guard let self, self.isOnScreen(created) else {
+                Task { await created.cancelNativeMenu(request.id) }
+                return
+            }
+            self.showNativeMenu(request, from: created)
+        }
         webView.onWillOpenContextMenu = { [weak self, weak created] menu, event in
             guard let self, let created else { return }
             self.populateContextMenu(menu, event: event, engine: created)
@@ -969,6 +1012,55 @@ final class ColumnController: NSObject {
         }
     }
 
+    /// Shows X's ⋯ or Repost menu (hidden in the page) as a native menu under its button, then picks
+    /// the chosen item on X's menu or closes it.
+    private func showNativeMenu(_ request: XNativeMenuRequest, from tabEngine: MinimalXWebEngine) {
+        noteActive()
+        Task { @MainActor [weak tabEngine] in
+            guard let tabEngine, await tabEngine.beginNativeMenu(request.id) else { return }
+            let picker = NativeMenuPicker()
+            let menu = NSMenu()
+            menu.autoenablesItems = false
+            for (index, entry) in request.items.enumerated() {
+                let item = NSMenuItem(title: entry.title, action: #selector(NativeMenuPicker.pick(_:)), keyEquivalent: "")
+                item.target = picker
+                item.tag = index
+                item.isEnabled = entry.isEnabled
+                if let symbol = entry.symbolName {
+                    item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+                }
+                menu.addItem(item)
+            }
+            // The post's Share menu is where everything for sending the post lives.
+            if request.isShareMenu, let post = request.postURL {
+                menu.addItem(.separator())
+                let item = NSMenuItem(title: "Open Post in Safari", action: #selector(NativeMenuPicker.pickOwn(_:)), keyEquivalent: "")
+                item.target = picker
+                item.image = NSImage(systemSymbolName: "safari", accessibilityDescription: nil)
+                item.representedObject = post
+                menu.addItem(item)
+            }
+            let webView = tabEngine.webView
+            let zoom = webView.pageZoom
+            let anchor = request.anchor
+            let left = request.alignsRight ? anchor.maxX * zoom - menu.size.width : anchor.minX * zoom
+            let below = anchor.maxY * zoom + 4
+            let point = NSPoint(
+                x: max(0, left),
+                y: webView.isFlipped ? below : webView.bounds.height - below
+            )
+            let picked = menu.popUp(positioning: nil, at: point, in: webView)
+            if picked, picker.choice == nil, picker.ownURL == nil {
+                // The item's action may arrive a moment after the menu closes.
+                await Task.yield()
+            }
+            await tabEngine.finishNativeMenu(request.id, choice: picker.choice)
+            if let own = picker.ownURL {
+                LinkRouter.openOutside(own)
+            }
+        }
+    }
+
     private func presentPhotoViewer(_ request: XPhotoViewerRequest, from tabEngine: MinimalXWebEngine) {
         PhotoViewer.shared.show(request)
     }
@@ -985,9 +1077,9 @@ final class ColumnController: NSObject {
             return
         }
 
-        // The first signed-in feed in any column preloads the shared Notifications page.
+        // The first signed-in feed in any column preloads the shared Grok, Alerts and Search pages.
         if tabEngines[.home] === tabEngine, XPageSection.of(tabEngine.currentURL) == .home {
-            sharedPages.preloadNotificationsIfNeeded(from: self)
+            sharedPages.preloadSharedTabsIfNeeded(from: self)
             WarmColumnPage.shared.prepareSoon(from: self)
         }
         if isOnScreen(tabEngine) {
@@ -1321,5 +1413,22 @@ final class ColumnBarView: NSView {
         } else {
             super.mouseDown(with: event)
         }
+    }
+}
+
+/// Remembers which item of a native post menu was picked.
+@MainActor
+private final class NativeMenuPicker: NSObject {
+    private(set) var choice: Int?
+
+    /// An app item (not one of X's): X's menu just closes, and the app acts on this URL.
+    private(set) var ownURL: URL?
+
+    @objc func pick(_ sender: NSMenuItem) {
+        choice = sender.tag
+    }
+
+    @objc func pickOwn(_ sender: NSMenuItem) {
+        ownURL = sender.representedObject as? URL
     }
 }

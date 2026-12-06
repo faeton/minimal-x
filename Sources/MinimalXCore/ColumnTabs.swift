@@ -5,6 +5,7 @@ extension XPageSection {
     public var rootURL: URL {
         switch self {
         case .home: return XURLPolicy.homeURL
+        case .grok: return XURLPolicy.grokURL
         case .notifications: return XURLPolicy.notificationsURL
         case .search: return XURLPolicy.searchURL
         }
@@ -15,7 +16,7 @@ extension XPageSection {
         of(url) ?? .home
     }
 
-    /// The page a new column or window copying `url` opens at. Notifications and Search are one shared
+    /// The page a new column or window copying `url` opens at. Grok, Notifications and Search are one shared
     /// page app-wide, so a copy of either opens at Home instead of taking that page from its column.
     public static func pageForCopy(of url: URL?) -> URL {
         let safe = XURLPolicy.duplicableURL(url)

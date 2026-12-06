@@ -113,6 +113,8 @@ struct MinimalXCorePolicyTests {
         #expect(XPageSection.home.rootURL == XURLPolicy.homeURL)
         #expect(XPageSection.notifications.rootURL == XURLPolicy.notificationsURL)
         #expect(XPageSection.search.rootURL == XURLPolicy.searchURL)
+        #expect(XPageSection.grok.rootURL.absoluteString == "https://x.com/i/grok")
+        #expect(XPageSection.allCases == [.home, .grok, .notifications, .search])
         #expect(XPageSection.tab(for: URL(string: "https://x.com/notifications/mentions")) == .notifications)
         #expect(XPageSection.tab(for: URL(string: "https://x.com/search?q=swift")) == .search)
         #expect(XPageSection.tab(for: URL(string: "https://x.com/jack/status/20")) == .home)
@@ -130,6 +132,7 @@ struct MinimalXCorePolicyTests {
         // Copies (new column, New Window) never take the shared Notifications or Search page.
         #expect(XPageSection.pageForCopy(of: URL(string: "https://x.com/notifications")) == XURLPolicy.homeURL)
         #expect(XPageSection.pageForCopy(of: URL(string: "https://x.com/explore")) == XURLPolicy.homeURL)
+        #expect(XPageSection.pageForCopy(of: URL(string: "https://x.com/i/grok?conversation=123")) == XURLPolicy.homeURL)
         #expect(XPageSection.pageForCopy(of: URL(string: "https://x.com/jack/status/20")).absoluteString == "https://x.com/jack/status/20")
         #expect(XPageSection.pageForCopy(of: URL(string: "https://x.com/i/flow/login")) == XURLPolicy.homeURL)
     }
@@ -150,6 +153,12 @@ struct MinimalXCorePolicyTests {
 
         // The active tab always has a page, and an unknown tab name falls back to Home.
         #expect(MinimalXColumnTabs(active: .search, pages: [:]).restorablePages == [.search: XURLPolicy.searchURL])
+        // A Grok conversation reopens where it was; sessions saved before Grok existed are unchanged.
+        let grokChat = URL(string: "https://x.com/i/grok?conversation=123")!
+        #expect(MinimalXColumnTabs(page: grokChat).activeTab == .grok)
+        #expect(MinimalXColumnTabs(page: grokChat).restorablePages == [.grok: grokChat])
+        let older = MinimalXColumnTabs(active: .notifications, pages: [.home: XURLPolicy.homeURL, .notifications: XURLPolicy.notificationsURL])
+        #expect(older.restorablePages[.grok] == nil)
         var odd = MinimalXColumnTabs(page: XURLPolicy.homeURL)
         odd.active = "lists"
         #expect(odd.activeTab == .home)
@@ -199,7 +208,7 @@ struct MinimalXCorePolicyTests {
         #expect(NotificationsRefreshPolicy.shouldRefreshOnShow(lastLoadedAt: start, now: fresh, url: nil))
     }
 
-    @Test("Toolbar switcher marks Home, Notifications, and Search pages and nothing else")
+    @Test("Toolbar switcher marks Home, Grok, Notifications, and Search pages and nothing else")
     func pageSectionForURL() {
         func section(_ string: String) -> XPageSection? { XPageSection.of(URL(string: string)) }
         #expect(section("https://x.com/home") == .home)
@@ -210,6 +219,8 @@ struct MinimalXCorePolicyTests {
         #expect(section("https://x.com/explore") == .search)
         #expect(section("https://x.com/explore/tabs/for-you") == .search)
         #expect(section("https://x.com/search?q=swift&src=typed_query") == .search)
+        #expect(section("https://x.com/i/grok") == .grok)
+        #expect(section("https://x.com/i/grok?conversation=123") == .grok)
 
         // Other X pages, look-alike paths, other hosts, and non-HTTPS pages mark no segment.
         #expect(section("https://x.com/jack/status/20") == nil)
@@ -219,6 +230,9 @@ struct MinimalXCorePolicyTests {
         #expect(section("https://x.com/notificationsx") == nil)
         #expect(section("https://x.com/search-advanced") == nil)
         #expect(section("https://x.com/i/flow/login") == nil)
+        // Forwards to another site; not the Grok page.
+        #expect(section("https://x.com/i/grok-redirect?url=x") == nil)
+        #expect(section("https://x.com/i/grokker") == nil)
         #expect(section("https://evil.example/home") == nil)
         #expect(section("http://x.com/home") == nil)
         #expect(XPageSection.of(nil) == nil)

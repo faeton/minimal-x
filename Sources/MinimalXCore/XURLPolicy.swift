@@ -49,6 +49,8 @@ public enum XPopupDecision: Sendable, Equatable {
 public enum XURLPolicy {
     public static let homeURL = URL(string: "https://x.com/home")!
     public static let notificationsURL = URL(string: "https://x.com/notifications")!
+    /// X's Grok page (a new chat).
+    public static let grokURL = URL(string: "https://x.com/i/grok")!
     /// X's standard search page (search box, trends, and topic tabs).
     public static let searchURL = URL(string: "https://x.com/explore")!
 

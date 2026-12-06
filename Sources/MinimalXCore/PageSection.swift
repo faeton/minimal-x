@@ -1,8 +1,9 @@
 import Foundation
 
-/// The three X pages a column's toolbar switcher can show as current.
+/// The X pages a column's toolbar switcher can show as current, in switcher order.
 public enum XPageSection: String, CaseIterable, Sendable {
     case home
+    case grok
     case notifications
     case search
 
@@ -15,6 +16,10 @@ public enum XPageSection: String, CaseIterable, Sendable {
         }
         if path == "/home" {
             return .home
+        }
+        // `/i/grok-redirect` is not Grok: it forwards to another site.
+        if path == "/i/grok" || path.hasPrefix("/i/grok/") {
+            return .grok
         }
         if path == "/notifications" || path.hasPrefix("/notifications/") {
             return .notifications

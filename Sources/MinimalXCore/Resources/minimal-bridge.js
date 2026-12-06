@@ -397,8 +397,38 @@
     }
   }
 
+  // X's own Grok icon from its sidebar link, sent once per page so the app's Grok tab can show it.
+  // Only the plain icon: on the Grok page (or when the link is marked current) X draws its
+  // selected variant instead.
+  let grokIconReported = false;
+  function reportGrokIcon() {
+    if (grokIconReported || classifyLocation() === "disallowed") return;
+    const path = window.location.pathname.toLowerCase();
+    if (path === "/i/grok" || path.startsWith("/i/grok/")) return;
+    const link = document.querySelector('header[role="banner"] a[href="/i/grok"]');
+    if (!link) return;
+    const current = link.getAttribute("aria-current");
+    if ((current && current !== "false") || link.getAttribute("aria-selected") === "true") return;
+    const svg = link.querySelector("svg");
+    if (!svg) return;
+    const paths = svg.querySelectorAll("path");
+    if (paths.length !== 1 || svg.querySelector("circle, rect, polygon, ellipse, line, polyline, use, image")) return;
+    grokIconReported = true;
+    try {
+      window.webkit.messageHandlers.minimalX.postMessage({
+        kind: "grokIcon",
+        viewBox: svg.getAttribute("viewBox") || "",
+        d: paths[0].getAttribute("d") || "",
+        fillRule: paths[0].getAttribute("fill-rule") || "",
+      });
+    } catch (_err) {
+      // Ignore during teardown.
+    }
+  }
+
   function evaluate(trigger, forceReport) {
     state.evaluationCount += 1;
+    reportGrokIcon();
 
     const root = document.documentElement;
     const primaryColumn = document.querySelector('[data-testid="primaryColumn"]');
@@ -831,30 +861,189 @@
   }
 
   // Remembers the post under the last right-click, for the native Share Post / Copy Post Link items.
+  // A post's own link wraps its timestamp; a quoted post's link sits inside the quote (later).
+  function postURLOfArticle(article) {
+    if (!article) return null;
+    for (const time of article.querySelectorAll("a[href] time")) {
+      const anchor = time.closest("a[href]");
+      const url = anchor && sameSiteURL(anchor.getAttribute("href"));
+      const match = url && url.pathname.match(POST_PATH_REGEX);
+      if (match) return `https://x.com/${match[1]}/status/${match[2]}`;
+    }
+    return null;
+  }
+
   function handleContextMenu(event) {
-    state.contextPost = null;
     const target = event.target;
     const onX = classifyLocation() !== "disallowed";
     const article = onX && target && target.closest ? target.closest("article") : null;
-    if (article) {
-      // A post's own link wraps its timestamp; a quoted post's link sits inside the quote.
-      for (const time of article.querySelectorAll("a[href] time")) {
-        const anchor = time.closest("a[href]");
-        const url = anchor && sameSiteURL(anchor.getAttribute("href"));
-        const match = url && url.pathname.match(POST_PATH_REGEX);
-        if (match) {
-          state.contextPost = `https://x.com/${match[1]}/status/${match[2]}`;
-          break;
-        }
-      }
+    state.contextPost = postURLOfArticle(article);
+    // The link and photo under the click, for the native Open Link and Save Image items.
+    let link = null;
+    let image = null;
+    if (onX && target && target.closest) {
+      const anchor = target.closest("a[href]");
+      if (anchor && /^https?:/i.test(anchor.href)) link = anchor.href;
+      const photo = target.closest('[data-testid="tweetPhoto"]');
+      const img = target.tagName === "IMG" ? target : photo && photo.querySelector("img");
+      if (img && img.src) image = img.src;
     }
     try {
       window.webkit?.messageHandlers?.minimalX?.postMessage({
         kind: "contextPost",
         post: state.contextPost,
+        link,
+        image,
       });
     } catch (_err) {
       // Ignore during teardown.
+    }
+  }
+
+  // Native post menus: a post's ⋯, Repost and Share buttons open X's menu as usual. It is hidden as it
+  // appears (in the MutationObserver microtask, before paint), its items go to the app as a native
+  // menu, and the pick is clicked on X's real item. X's menu shows again whenever anything goes wrong
+  // (unreadable items, no answer from the app, a menu that does not close): never open but hidden.
+  // Share has no test id: it is the action bar's menu button without one ("Share post").
+  const NATIVE_SHARE_TRIGGER = 'article [role="group"] button[aria-haspopup="menu"]:not([data-testid])';
+  const NATIVE_MENU_TRIGGERS =
+    'article [data-testid="caret"], article [data-testid="retweet"], article [data-testid="unretweet"], ' +
+    NATIVE_SHARE_TRIGGER;
+  const NATIVE_MENU_APPEAR_MS = 800; // trigger click → X's menu appears
+  const NATIVE_MENU_ANSWER_MS = 1000; // menu sent → the app says it is showing it
+  const NATIVE_MENU_CLOSE_MS = 600; // pick or dismiss → X's menu is gone
+  const nativeMenu = { enabled: false, pending: null, observer: null, current: null, seq: 0 };
+
+  function armNativeMenu(event) {
+    if (!nativeMenu.enabled || classifyLocation() === "disallowed") return;
+    const target = event.target;
+    const trigger = target && target.closest ? target.closest(NATIVE_MENU_TRIGGERS) : null;
+    // A click while X's menu is open closes it; nothing to take over.
+    if (!trigger || trigger.getAttribute("aria-expanded") === "true") return;
+    const pending = { trigger, at: performance.now() };
+    nativeMenu.pending = pending;
+    if (!nativeMenu.observer) nativeMenu.observer = new MutationObserver(onNativeMenuMutations);
+    nativeMenu.observer.observe(document.documentElement, { childList: true, subtree: true });
+    setTimeout(() => {
+      if (nativeMenu.pending === pending) disarmNativeMenu();
+    }, NATIVE_MENU_APPEAR_MS);
+  }
+
+  function disarmNativeMenu() {
+    nativeMenu.pending = null;
+    if (nativeMenu.observer) nativeMenu.observer.disconnect();
+  }
+
+  function onNativeMenuMutations(mutations) {
+    const pending = nativeMenu.pending;
+    if (!pending) return disarmNativeMenu();
+    for (const mutation of mutations) {
+      for (const node of mutation.addedNodes) {
+        if (node.nodeType !== 1) continue;
+        const menu = node.matches('[role="menu"]') ? node : node.querySelector('[role="menu"]');
+        if (menu && menu.closest("#layers")) {
+          disarmNativeMenu();
+          takeNativeMenu(menu, pending.trigger);
+          return;
+        }
+      }
+    }
+  }
+
+  function takeNativeMenu(menu, trigger) {
+    const elements = [...menu.querySelectorAll('[role="menuitem"]')];
+    if (elements.length === 0 || elements.length > 40) return;
+    menu.style.setProperty("opacity", "0", "important");
+    const items = elements.map((el) => ({
+      title: ((el.innerText || el.textContent || "").split("\n")[0] || "").trim(),
+      testid: el.getAttribute("data-testid") || "",
+      disabled: el.getAttribute("aria-disabled") === "true",
+    }));
+    const menuState = {
+      id: `${DOC_ID}-${++nativeMenu.seq}`,
+      menu,
+      trigger,
+      elements,
+      timer: 0,
+      revealed: false,
+    };
+    if (items.some((item) => !item.title)) return revealNativeMenu(menuState, "unreadable");
+    if (nativeMenu.current) revealNativeMenu(nativeMenu.current, "replaced");
+    nativeMenu.current = menuState;
+    menuState.timer = setTimeout(() => revealNativeMenu(menuState, "no-answer"), NATIVE_MENU_ANSWER_MS);
+    const rect = trigger.getBoundingClientRect();
+    try {
+      window.webkit.messageHandlers.minimalX.postMessage({
+        kind: "nativeMenu",
+        id: menuState.id,
+        items,
+        anchor: { x: rect.left, y: rect.top, width: rect.width, height: rect.height },
+        viewportWidth: window.innerWidth,
+        menu: trigger.matches(NATIVE_SHARE_TRIGGER) ? "share" : "post",
+        post: postURLOfArticle(trigger.closest("article")),
+      });
+    } catch (_err) {
+      revealNativeMenu(menuState, "no-app");
+    }
+  }
+
+  // Shows X's own menu again (when it is still open) and lets go of it.
+  function revealNativeMenu(menuState, reason) {
+    clearTimeout(menuState.timer);
+    if (!menuState.revealed) {
+      menuState.revealed = true;
+      menuState.menu.style.removeProperty("opacity");
+      if (reason && menuState.menu.isConnected) {
+        try {
+          window.webkit.messageHandlers.minimalX.postMessage({ kind: "nativeMenuFallback", reason });
+        } catch (_err) {
+          // Ignore during teardown.
+        }
+      }
+    }
+    if (nativeMenu.current === menuState) nativeMenu.current = null;
+  }
+
+  // The app is about to show its menu: true when X's menu is still hidden and waiting for it.
+  function nativeMenuShown(id) {
+    const menuState = nativeMenu.current;
+    if (!menuState || menuState.id !== id || menuState.revealed || !menuState.menu.isConnected) return false;
+    clearTimeout(menuState.timer);
+    return true;
+  }
+
+  // The app's menu closed: clicks the picked item on X's menu, or closes X's menu (index -1).
+  function nativeMenuChoose(id, index) {
+    const menuState = nativeMenu.current;
+    if (!menuState || menuState.id !== id) return "stale";
+    clearTimeout(menuState.timer);
+    const { menu, trigger, elements } = menuState;
+    if (!menu.isConnected) {
+      nativeMenu.current = null;
+      return "gone";
+    }
+    const picked = index >= 0 && index < elements.length ? elements[index] : null;
+    if (picked && picked.isConnected) {
+      picked.click();
+    } else if (trigger.isConnected && trigger.getAttribute("aria-expanded") === "true") {
+      trigger.click();
+    } else {
+      // The button left the page (the feed re-rendered): X's full-screen backdrop closes the menu.
+      const backdrop = [...(menu.parentElement ? menu.parentElement.children : [])].find((el) => el !== menu);
+      if (backdrop) backdrop.click();
+    }
+    menuState.timer = setTimeout(() => {
+      if (menu.isConnected) revealNativeMenu(menuState, "still-open");
+      else if (nativeMenu.current === menuState) nativeMenu.current = null;
+    }, NATIVE_MENU_CLOSE_MS);
+    return "ok";
+  }
+
+  function setNativeMenus(on) {
+    nativeMenu.enabled = on === true;
+    if (!nativeMenu.enabled) {
+      disarmNativeMenu();
+      if (nativeMenu.current) revealNativeMenu(nativeMenu.current, null);
     }
   }
 
@@ -924,6 +1113,7 @@
   window.addEventListener("pointerdown", handlePhotoPress, { capture: true, passive: true });
   window.addEventListener("click", handlePhotoClick, true);
   window.addEventListener("contextmenu", handleContextMenu, true);
+  window.addEventListener("click", armNativeMenu, true);
 
   window.addEventListener("scroll", handlePassiveScroll, { passive: true });
   window.addEventListener("popstate", () => {
@@ -947,6 +1137,9 @@
       if (typeof config?.photoViewer === "boolean") {
         state.photoViewer = config.photoViewer;
       }
+      if (typeof config?.nativeMenus === "boolean") {
+        setNativeMenus(config.nativeMenus);
+      }
       state.lastRejectedAnchor = null;
       startObserver();
       return evaluate("configure", true);
@@ -954,6 +1147,13 @@
     evaluate(trigger) {
       startObserver();
       return evaluate(trigger || "native", true);
+    },
+    setNativeMenus,
+    nativeMenuShown,
+    nativeMenuChoose,
+    nativeMenuCancel(id) {
+      const menuState = nativeMenu.current;
+      if (menuState && menuState.id === id) revealNativeMenu(menuState, "app-declined");
     },
     scrollToTopSmart() {
       const vh = window.innerHeight || 900;
@@ -1050,6 +1250,7 @@
     if (typeof cfg.hideComposer === "boolean") state.hideComposer = cfg.hideComposer;
     if (typeof cfg.layoutCSS === "string") state.layoutCSS = cfg.layoutCSS;
     if (typeof cfg.photoViewer === "boolean") state.photoViewer = cfg.photoViewer;
+    if (typeof cfg.nativeMenus === "boolean") setNativeMenus(cfg.nativeMenus);
   }
 
   // Apply hiding & layout sheet immediately at document-start before first paint.
